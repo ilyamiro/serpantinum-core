@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "id": "test.sample",
+  "name": "@plugin.name",
+  "version": "1.0.0",
+  "description": "A plugin for the tests",
+  "authors": ["tester"],
+  "license": "MIT",
+  "homepage": "https://example.com/sample",
+  "serpantinum": ">=1.0.0",
+  "api": 1,
+  "icon": "icon.svg",
+  "i18n": "i18n",
+  "permissions": ["system", "media"],
+  "main": "Main.qml",
+  "contributes": {
+    "barModules": [
+      {"id": "clock", "name": "@bar.name", "face": "BarSample.qml", "variants": {"pill": {"face": "ui/BarPill.qml"}}}
+    ],
+    "widgets": [
+      {"id": "ring", "variants": {"ring": {"file": "WidgetRing.qml", "label": "@widget.ring"}}}
+    ],
+    "windows": [{"id": "panel", "file": "Panel.qml", "autostart": false}],
+    "settings": "Settings.qml"
+  }
+}

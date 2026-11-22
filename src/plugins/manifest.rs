@@ -1,0 +1,283 @@
+//! The generic checks of `serpantinum-plugin.json` and of the plugin tree around it. What the
+//! manifest's `contributes` holds is the shell's business, so only the files it points to are checked.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use semver::{Version, VersionReq};
+use serde_json::{Map, Value as Json, json};
+
+/// The file at the root of every plugin
+pub const MANIFEST: &str = "serpantinum-plugin.json";
+const MAX_TREE_BYTES: u64 = 50 * 1024 * 1024;
+const KNOWN_KEYS: &[&str] = &[
+    "schema",
+    "id",
+    "name",
+    "version",
+    "api",
+    "description",
+    "license",
+    "homepage",
+    "icon",
+    "main",
+    "i18n",
+    "authors",
+    "serpantinum",
+    "permissions",
+    "contributes",
+];
+const FILE_EXTENSIONS: &[&str] = &[".qml", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp"];
+
+/// One thing wrong with a plugin, or worth a second look
+pub struct Issue {
+    pub field: String,
+    pub message: String,
+}
+
+impl Issue {
+    fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Issue { field: field.into(), message: message.into() }
+    }
+
+    pub fn to_json(&self) -> Json {
+        json!({"field": self.field, "message": self.message})
+    }
+}
+
+/// What checking a plugin directory found
+pub struct Validation {
+    pub manifest: Option<Json>,
+    pub errors: Vec<Issue>,
+    pub warnings: Vec<Issue>,
+}
+
+impl Validation {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// The verdict with its errors and warnings, and the manifest too when asked
+    pub fn to_json(&self, with_manifest: bool) -> Json {
+        let issues = |list: &[Issue]| Json::Array(list.iter().map(Issue::to_json).collect());
+        let mut map = Map::new();
+        map.insert("ok".to_owned(), Json::Bool(self.ok()));
+        if with_manifest {
+            map.insert("manifest".to_owned(), self.manifest.clone().unwrap_or(Json::Null));
+        }
+        map.insert("errors".to_owned(), issues(&self.errors));
+        map.insert("warnings".to_owned(), issues(&self.warnings));
+        Json::Object(map)
+    }
+
+    /// The manifest's version, when it has one
+    pub fn version(&self) -> Option<&str> {
+        self.manifest.as_ref()?.get("version")?.as_str()
+    }
+
+    /// The errors on one line, for a refusal
+    pub fn summary(&self) -> String {
+        let issues: Vec<String> = self.errors.iter().map(|i| format!("{}: {}", i.field, i.message)).collect();
+        issues.join("; ")
+    }
+
+    /// The plugin's id, when the manifest has a valid one
+    pub fn id(&self) -> Option<&str> {
+        self.manifest.as_ref()?.get("id")?.as_str().filter(|id| valid_id(id))
+    }
+}
+
+/// Whether `id` is a dotted name of lowercase words, like `someone.pomodoro`
+pub fn valid_id(id: &str) -> bool {
+    let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (3..=64).contains(&id.len()) && id.contains('.') && id.split('.').all(word)
+}
+
+/// Checks the plugin in `dir` against the manifest rules, and `host` against its `serpantinum`
+/// requirement when given
+pub fn validate(dir: &Path, host: Option<&Version>) -> Validation {
+    let mut result = Validation { manifest: None, errors: Vec::new(), warnings: Vec::new() };
+    let root = match dir.canonicalize() {
+        Ok(root) if root.is_dir() => root,
+        _ => {
+            result.errors.push(Issue::new("dir", format!("{} is not a directory", dir.display())));
+            return result;
+        }
+    };
+    let text = match fs::read_to_string(root.join(MANIFEST)) {
+        Ok(text) => text,
+        Err(e) => {
+            result.errors.push(Issue::new(MANIFEST, format!("cannot read it: {e}")));
+            return result;
+        }
+    };
+    match serde_json::from_str::<Json>(&text) {
+        Ok(Json::Object(map)) => {
+            check_fields(&map, &root, host, &mut result);
+            result.manifest = Some(Json::Object(map));
+        }
+        Ok(_) => result.errors.push(Issue::new(MANIFEST, "is not a JSON object")),
+        Err(e) => result.errors.push(Issue::new(MANIFEST, format!("is not valid JSON: {e}"))),
+    }
+    if result.manifest.is_some() {
+        check_tree(&root, &mut result.errors);
+    }
+    result
+}
+
+fn check_fields(map: &Map<String, Json>, root: &Path, host: Option<&Version>, result: &mut Validation) {
+    let errors = &mut result.errors;
+    for key in map.keys().filter(|k| !KNOWN_KEYS.contains(&k.as_str())) {
+        result.warnings.push(Issue::new(key, "unknown key"));
+    }
+    if map.get("schema").and_then(Json::as_u64) != Some(1) {
+        errors.push(Issue::new("schema", "must be 1"));
+    }
+    match map.get("id").and_then(Json::as_str) {
+        Some(id) if valid_id(id) => {}
+        _ => errors
+            .push(Issue::new("id", "must be a dotted lowercase name of 3 to 64 characters, like someone.pomodoro")),
+    }
+    if !map.get("name").and_then(Json::as_str).is_some_and(|n| !n.trim().is_empty()) {
+        errors.push(Issue::new("name", "must be a non-empty string"));
+    }
+    if !map.get("version").and_then(Json::as_str).is_some_and(|v| Version::parse(v).is_ok()) {
+        errors.push(Issue::new("version", "must be a semantic version"));
+    }
+    if !map.get("api").and_then(Json::as_u64).is_some_and(|api| api > 0) {
+        errors.push(Issue::new("api", "must be a positive integer"));
+    }
+    for key in ["description", "license", "homepage", "icon", "main", "i18n"] {
+        if map.get(key).is_some_and(|v| !v.is_string()) {
+            errors.push(Issue::new(key, "must be a string"));
+        }
+    }
+    for key in ["authors", "permissions"] {
+        match map.get(key) {
+            None => {}
+            Some(Json::Array(items)) if items.iter().all(Json::is_string) => {}
+            Some(_) => errors.push(Issue::new(key, "must be an array of strings")),
+        }
+    }
+    if map.get("contributes").is_some_and(|v| !v.is_object()) {
+        errors.push(Issue::new("contributes", "must be an object"));
+    }
+    match map.get("serpantinum") {
+        None => {}
+        Some(Json::String(text)) => match VersionReq::parse(text) {
+            Ok(req) => {
+                if host.is_some_and(|version| !req.matches(version)) {
+                    errors.push(Issue::new("serpantinum", format!("requires Serpantinum {req}")));
+                }
+            }
+            Err(_) => errors.push(Issue::new("serpantinum", "must be a semantic version requirement")),
+        },
+        Some(_) => errors.push(Issue::new("serpantinum", "must be a string")),
+    }
+
+    if let Some(main) = map.get("main").and_then(Json::as_str) {
+        check_path(root, "main", main, false, errors);
+    }
+    if let Some(i18n) = map.get("i18n").and_then(Json::as_str) {
+        check_catalogue(root, i18n, errors);
+    }
+    if let Some(icon) = map.get("icon").and_then(Json::as_str).filter(|i| i.contains('.')) {
+        check_path(root, "icon", icon, false, errors);
+    }
+    if let Some(contributes) = map.get("contributes") {
+        check_contributed_files(root, "contributes", contributes, errors);
+    }
+}
+
+/// Resolves the relative path `value` inside `root`, or says why it cannot be
+fn resolve(root: &Path, value: &str) -> Result<PathBuf, &'static str> {
+    let path = Path::new(value);
+    if value.is_empty() {
+        return Err("must not be empty");
+    }
+    if path.is_absolute() {
+        return Err("must be a relative path");
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err("must not contain ..");
+    }
+    let full = root.join(path).canonicalize().map_err(|_| "does not exist")?;
+    if full.starts_with(root) { Ok(full) } else { Err("points outside the plugin") }
+}
+
+fn check_path(root: &Path, field: &str, value: &str, dir: bool, errors: &mut Vec<Issue>) -> Option<PathBuf> {
+    match resolve(root, value) {
+        Ok(full) if full.is_dir() == dir => Some(full),
+        Ok(_) => {
+            errors.push(Issue::new(field, if dir { "is not a directory" } else { "is not a file" }));
+            None
+        }
+        Err(message) => {
+            errors.push(Issue::new(field, message));
+            None
+        }
+    }
+}
+
+fn check_catalogue(root: &Path, value: &str, errors: &mut Vec<Issue>) {
+    let Some(dir) = check_path(root, "i18n", value, true, errors) else { return };
+    let parsed = fs::read_to_string(dir.join("en.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str::<Json>(&text).map_err(|e| e.to_string()));
+    if let Err(e) = parsed {
+        errors.push(Issue::new("i18n", format!("en.json is not usable: {e}")));
+    }
+}
+
+fn check_contributed_files(root: &Path, field: &str, value: &Json, errors: &mut Vec<Issue>) {
+    match value {
+        Json::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            if FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+                check_path(root, field, text, false, errors);
+            }
+        }
+        Json::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                check_contributed_files(root, &format!("{field}[{index}]"), item, errors);
+            }
+        }
+        Json::Object(map) => {
+            for (key, item) in map {
+                check_contributed_files(root, &format!("{field}.{key}"), item, errors);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Looks for links leading out of `root`, a `.gitmodules` file and a tree that is too big
+fn check_tree(root: &Path, errors: &mut Vec<Issue>) {
+    let mut total = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if entry.file_name() == ".gitmodules" {
+                errors.push(Issue::new(relative.clone(), "submodules are not allowed"));
+            }
+            if meta.is_symlink() {
+                match path.canonicalize() {
+                    Ok(target) if target.starts_with(root) => {}
+                    Ok(_) => errors.push(Issue::new(relative, "is a link that points outside the plugin")),
+                    Err(_) => errors.push(Issue::new(relative, "is a link that cannot be resolved")),
+                }
+            } else if meta.is_dir() {
+                pending.push(path);
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    if total > MAX_TREE_BYTES {
+        errors.push(Issue::new("dir", "is bigger than 50 MB"));
+    }
+}

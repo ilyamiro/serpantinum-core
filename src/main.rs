@@ -11,6 +11,7 @@ mod locks;
 mod monitors;
 mod network;
 mod notify;
+mod plugins;
 mod presets;
 mod screentime;
 mod sysinfo;

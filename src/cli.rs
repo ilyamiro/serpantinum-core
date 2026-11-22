@@ -25,7 +25,7 @@ use crate::dbus::{
     COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH, LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE,
     NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH, SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
-use crate::{launcher, monitors, notify, presets, screentime, system, wallpaper};
+use crate::{launcher, monitors, notify, plugins, presets, screentime, system, wallpaper};
 
 pub const USAGE: &str = "\
 Usage: serpantinum-core [COMMAND]
@@ -79,6 +79,33 @@ Commands:
                                 screenshots it no longer uses; widgets, which replaces the widgets
                                 snapshot of PRESET_PATH with the JSON and prints nothing; or delete.
                                 Needs no daemon
+  plugins list                  Print the installed plugins with their manifests and problems
+  plugins validate DIR          Check the plugin in DIR and print the errors and warnings. Exits
+                                with 1 when it is not valid
+  plugins inspect SOURCE        Fetch SOURCE into the staging directory and print its manifest and
+                                validation. SOURCE is owner/repo[@REF] or a GitHub URL; REF is a
+                                tag, a branch or a commit
+  plugins install SOURCE        Install a valid plugin from SOURCE; --force replaces an installed
+                                plugin of the same id that came from elsewhere
+  plugins update [ID...]        Update the plugins from git (all by default) and print what changed
+                                and what failed; --check only prints the new commits
+  plugins remove ID             Remove a plugin and its cache; --purge also removes its data
+  plugins link DIR              Use the plugin in DIR in place through a symlink; --force replaces
+                                an installed plugin of the same id
+  plugins unlink ID             Remove the link of a linked plugin
+  plugins registry              Merge the plugin registries given with --registry SOURCE, repeatable
+                                and in priority order, into one list of plugins, each marked with
+                                what is installed, and print it with the state of every source.
+                                SOURCE is the absolute path of a JSON file, or a git source whose
+                                root holds registry.json. Git sources are kept in --registry-cache
+                                and fetched again after 6 hours or with --refresh; when a fetch
+                                fails the cached copy is used and marked stale
+                                The plugins commands take --plugins-dir, --lock, --staging-dir,
+                                --data-dir, --cache-dir, --serpantinum-version and --extra-lock
+                                (a lock file of plugins installed otherwise, listed as nix) with
+                                a value each, and --allow-any-host to accept other https and
+                                file URLs. Their defaults are under the XDG directories. Needs no
+                                daemon
   clipboard list OFFSET LIMIT   Print a page of the clipboard history
   clipboard pin ID              Pin or unpin an entry
   clipboard delete ID           Delete an entry
@@ -185,6 +212,11 @@ fn command(args: &[String]) -> Result<()> {
     {
         return notify_command(rest);
     }
+    if let Some((first, rest)) = args.split_first()
+        && first == "plugins"
+    {
+        return plugins_command(rest);
+    }
     let (positional, options) = options(args)?;
     if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {
         return Err(usage(format!("unknown option --{name}")));
@@ -287,6 +319,13 @@ fn notify_command(args: &[String]) -> Result<()> {
         print(&action);
     }
     Ok(())
+}
+
+fn plugins_command(args: &[String]) -> Result<()> {
+    let request = plugins::parse(args).map_err(usage)?;
+    let reply = plugins::run(&request).map_err(failed)?;
+    print(&reply.json.to_string());
+    if reply.ok { Ok(()) } else { Err(failed("the plugin is not valid")) }
 }
 
 fn connect() -> Result<Connection> {

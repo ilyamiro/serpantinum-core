@@ -32,11 +32,12 @@ serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries
 serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
+serpantinum-core plugins install owner/repo@v1.2.0
 serpantinum-core notify --app Shot --action default=Open "Saved" "In ~/Pictures"
 serpantinum-core quit
 ```
 
-`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `wallpaper` and `presets` starts
+`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `wallpaper`, `presets` and `plugins` starts
 the daemon when it is not running, and `watch` starts it again if it goes away.
 
 Feeds cost nothing while nobody watches them: the daemon samples only while a client holds a lease,
@@ -91,6 +92,23 @@ as the preset `PRESET_PATH` together with the layouts of `WIDGETS_DIR/*/layout.j
 screenshots the old file used and the new one does not. `widgets` replaces the widgets snapshot of
 `PRESET_PATH` with the JSON and prints nothing, `delete` removes a preset and its screenshots, and
 `list` only lists. Files are written through a temporary file and a rename.
+
+`plugins` is the shell's plugin package manager. `install owner/repo[@REF]` clones the repository
+with `git` (no hooks, no submodules, a 120 second limit) into the staging directory, checks its
+`serpantinum-plugin.json` and the files it points to, and moves it to `<plugins-dir>/<id>`.
+`inspect` does the fetch and the checks without installing, `update` follows the branch or tag the
+plugin was installed from, `link` points the plugins directory at a folder being developed, and
+`validate` checks a folder. What came from where is recorded in the lock file. Every command prints
+one JSON object, and the directories default to `$XDG_DATA_HOME/serpantinum/plugins`,
+`$XDG_STATE_HOME/serpantinum/plugins.lock.json` and the like. URLs other than GitHub's need
+`--allow-any-host`.
+
+`plugins registry --registry SOURCE ...` merges plugin indexes (`registry.json`, a `plugins` array
+of entries with an `id`, a `repo` and a `name`) into one list. A source is a local file or a git
+repository, which is cached under `--registry-cache` (default
+`$XDG_CACHE_HOME/serpantinum/plugin-registries`) for 6 hours or until `--refresh`, and used stale
+when it cannot be fetched. The first source to list an id wins, invalid entries are reported per
+source, and each plugin says whether it is installed.
 
 The clipboard commands read the history from [cliphist](https://github.com/sentriz/cliphist), which
 must be installed. Decoded images and pins are kept in `--cache-dir`, by default
