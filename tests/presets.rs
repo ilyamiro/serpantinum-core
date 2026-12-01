@@ -187,6 +187,18 @@ fn delete_removes_the_preset_and_its_screenshots() {
 }
 
 #[test]
+fn delete_removes_the_lockscreen_screenshots() {
+    let fx = Fixture::new();
+    for name in ["x_lockscreen.png", "x_lockpanel.png"] {
+        fx.put(name, "x");
+    }
+    let preset = json!({"settings": {}, "snapshot": {"lockscreen": {"file": "x_lockscreen.png"}, "lockpanel": {"file": "x_lockpanel.png"}}});
+    fx.put("x.json", &preset.to_string());
+    assert!(fx.run(&["delete", &fx.preset("x.json")]).status.success());
+    assert!(!fx.exists("x.json") && !fx.exists("x_lockscreen.png") && !fx.exists("x_lockpanel.png"));
+}
+
+#[test]
 fn delete_of_a_missing_preset_succeeds() {
     let fx = Fixture::new();
     let output = fx.run(&["delete", &fx.preset("gone.json")]);
