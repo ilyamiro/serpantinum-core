@@ -169,6 +169,36 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(sql)
     }
 
+    /// Every entry, least recently used first, with when it was last used (milliseconds)
+    pub fn by_use(&self) -> Result<Vec<(Row, i64)>, String> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, kind, hash, preview, pinned, used FROM entries ORDER BY used ASC, id ASC")
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([], |r| {
+                let row = Row {
+                    id: r.get(0)?,
+                    kind: Kind::from_name(&r.get::<_, String>(1)?),
+                    hash: r.get(2)?,
+                    preview: r.get(3)?,
+                    pinned: r.get::<_, i64>(4)? != 0,
+                };
+                Ok((row, r.get(5)?))
+            })
+            .map_err(sql)?;
+        rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    /// The kind of an entry
+    pub fn kind(&self, id: i64) -> Result<Option<Kind>, String> {
+        self.conn
+            .query_row("SELECT kind FROM entries WHERE id = ?1", [id], |r| r.get::<_, String>(0))
+            .optional()
+            .map(|k| k.map(|k| Kind::from_name(&k)))
+            .map_err(sql)
+    }
+
     /// The ids of every entry, newest first
     pub fn ids(&self) -> Result<Vec<i64>, String> {
         let mut statement = self.conn.prepare("SELECT id FROM entries ORDER BY used DESC, id DESC").map_err(sql)?;

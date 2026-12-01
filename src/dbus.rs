@@ -1003,14 +1003,18 @@ impl ScreenTimeFeed {
     }
 }
 
-pub struct Core;
+pub struct Core {
+    pub clipboard: Arc<ClipboardFeed>,
+}
 
 #[interface(name = "org.serpantinum.Core")]
 impl Core {
     fn quit(&self) {
-        // Exits once the reply is on its way
-        std::thread::spawn(|| {
+        let clipboard = self.clipboard.clone();
+        // Exits once the reply is on its way, handing a served selection on first
+        std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
+            clipboard.hand_off();
             std::process::exit(0);
         });
     }
@@ -1386,6 +1390,8 @@ pub struct ClipboardFeed {
     path: PathBuf,
     store: Mutex<Option<Store>>,
     copies: Mutex<Vec<wayland::Copy>>,
+    /// The entry core serves as the selection
+    serving: Mutex<Option<i64>>,
     state: Mutex<ClipboardState>,
     bus: OnceLock<zbus::blocking::Connection>,
 }
@@ -1400,6 +1406,7 @@ impl ClipboardFeed {
             home,
             store: Mutex::new(None),
             copies: Mutex::default(),
+            serving: Mutex::new(None),
             state: Mutex::new(ClipboardState { backend: "none", ready: false, connected: false, revision: 0 }),
             bus: OnceLock::new(),
         })
@@ -1470,13 +1477,28 @@ impl ClipboardFeed {
             return Ok(false);
         }
         let (reply, answer) = std::sync::mpsc::channel();
-        self.copies.lock().unwrap().push(wayland::Copy { parts, asked: Instant::now(), reply });
+        self.copies.lock().unwrap().push(wayland::Copy { id, parts, asked: Instant::now(), reply });
         self.waker.wake();
         if !answer.recv_timeout(clipboard::COPY_WAIT).unwrap_or(false) {
             return Ok(false);
         }
+        *self.serving.lock().unwrap() = Some(id);
         self.change(|store| store.touch(id, wayland::now_ms()))?;
         Ok(true)
+    }
+
+    /// Before the daemon exits: a selection it serves goes to a holder process, so it stays
+    /// pasteable
+    pub fn hand_off(&self) {
+        let Some(id) = *self.serving.lock().unwrap() else { return };
+        let parts = match self.with_store(|store| store.parts(id)) {
+            Ok(parts) if !parts.is_empty() => parts,
+            _ => return,
+        };
+        let vars = self.vars.lock().unwrap().clone();
+        if let Err(error) = clipboard::spawn_hold(&vars, &parts) {
+            eprintln!("serpantinum-core: {error}");
+        }
     }
 
     fn current(&self, vars: &BTreeMap<String, String>) -> bool {
@@ -1502,6 +1524,7 @@ impl ClipboardFeed {
                         eprintln!("serpantinum-core: lost the clipboard: {error}");
                     }
                     self.publish(|s| s.connected = false);
+                    *self.serving.lock().unwrap() = None;
                 }
                 Err(wayland::ConnectError::Unsupported) => {
                     self.publish(|s| {
@@ -1548,6 +1571,13 @@ impl wayland::Host for ClipboardHost<'_> {
 
     fn copies(&self) -> Vec<wayland::Copy> {
         std::mem::take(&mut *self.feed.copies.lock().unwrap())
+    }
+
+    fn released(&self, id: i64) {
+        let mut serving = self.feed.serving.lock().unwrap();
+        if *serving == Some(id) {
+            *serving = None;
+        }
     }
 
     fn captured(&self, parts: Vec<(String, Vec<u8>)>, at: i64) {

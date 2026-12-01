@@ -73,7 +73,7 @@ fn run() -> Result<Outcome, String> {
     let clipboard = ClipboardFeed::new(home);
 
     let server = bus.object_server();
-    server.at("/", Core).map_err(|e| e.to_string())?;
+    server.at("/", Core { clipboard: clipboard.clone() }).map_err(|e| e.to_string())?;
     server.at(SYSINFO_PATH, SysInfo(sysinfo.clone())).map_err(|e| e.to_string())?;
     server.at(LOCKS_PATH, LockState(locks.clone())).map_err(|e| e.to_string())?;
     server.at(CLIPBOARD_PATH, Clipboard(clipboard.clone())).map_err(|e| e.to_string())?;

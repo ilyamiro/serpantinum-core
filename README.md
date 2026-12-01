@@ -32,6 +32,9 @@ serpantinum-core watch clipboard              # keep the clipboard history while
 serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries, pinned ones first
 serpantinum-core clipboard text 42            # the whole text of an entry
 serpantinum-core clipboard copy 42            # make an entry the clipboard again
+serpantinum-core clipboard export             # the history as cliphist list prints it
+serpantinum-core clipboard decode 42          # an entry's data, as cliphist decode prints it
+serpantinum-core clipboard export-db ~/db     # the history as a new cliphist database
 serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
@@ -104,6 +107,25 @@ image, and copying an entry back serves all of them under every name they answer
 daemon, which keeps serving it after the watcher leaves. Selections marked as a password manager's
 secret (`x-kde-passwordManagerHint`) and the primary selection are never read, and copies the
 daemon serves itself are not recorded again. A copy seen before moves up instead of repeating.
+
+When the daemon quits while it serves an entry, it first hands the entry to a
+`serpantinum-core clipboard hold` process of its own session, which serves it until something else
+is copied, so stopping or upgrading the daemon never empties the clipboard. `clipboard copy` starts
+such a holder itself when the daemon follows no clipboard.
+
+Recording needs only a `watch clipboard` running, so core works as a clipboard manager without the
+shell: start `serpantinum-core watch clipboard` with the compositor. `clipboard export`, `decode` and
+`export-db` read the history file themselves and need no daemon. `export` prints `cliphist list`
+lines and `decode` takes one, so pickers made for cliphist work, and `copy` takes one too, keeping
+every type of the entry:
+
+```sh
+serpantinum-core clipboard copy "$(serpantinum-core clipboard export | fuzzel --dmenu)"
+serpantinum-core clipboard export | fuzzel --dmenu | serpantinum-core clipboard decode | wl-copy
+```
+
+`export-db PATH` writes a cliphist database that cliphist 0.7 and later read, renumbered oldest
+first with the time and type of every entry, and never overwrites a file.
 
 The history is `$XDG_STATE_HOME/serpantinum/clipboard/history.sqlite`, readable by its owner only,
 with deleted entries overwritten in the file. It keeps the newest 750 unpinned entries, within 512 MiB.

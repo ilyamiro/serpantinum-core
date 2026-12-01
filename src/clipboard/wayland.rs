@@ -46,6 +46,7 @@ pub fn now_ms() -> i64 {
 
 /// Asks the loop to serve stored parts as the selection; `reply` learns whether it did
 pub struct Copy {
+    pub id: i64,
     pub parts: Vec<(String, Vec<u8>)>,
     pub asked: Instant,
     pub reply: Sender<bool>,
@@ -61,6 +62,8 @@ pub trait Host {
     fn copies(&self) -> Vec<Copy>;
     /// A new selection, read at `at` milliseconds, by type
     fn captured(&self, parts: Vec<(String, Vec<u8>)>, at: i64);
+    /// Entry `id`, which core served, is no longer the selection
+    fn released(&self, id: i64);
 }
 
 #[derive(Debug)]
@@ -369,6 +372,7 @@ impl Write {
 
 /// A selection core serves: each offered type with the data it is served from
 struct Served {
+    id: i64,
     source: Source,
     data: HashMap<String, Arc<Vec<u8>>>,
 }
@@ -406,6 +410,8 @@ pub struct Client {
     backend: &'static str,
     served: HashMap<ObjectId, Served>,
     captures: Vec<Capture>,
+    /// False for a holder, which only serves
+    record: bool,
     writes: Vec<Write>,
 }
 
@@ -451,6 +457,7 @@ pub fn connect(vars: &BTreeMap<String, String>) -> Result<Client, ConnectError> 
         backend,
         served: HashMap::new(),
         captures: Vec::new(),
+        record: true,
         writes: Vec::new(),
     })
 }
@@ -478,12 +485,13 @@ impl Client {
                     Event::Cancelled(source) => {
                         if let Some(served) = self.served.remove(&source) {
                             served.source.destroy();
+                            host.released(served.id);
                         }
                     }
                 }
             }
             for copy in host.copies() {
-                let done = copy.asked.elapsed() < super::COPY_WAIT && self.copy(copy.parts);
+                let done = copy.asked.elapsed() < super::COPY_WAIT && self.copy(copy.id, copy.parts);
                 let _ = copy.reply.send(done);
             }
             let now = Instant::now();
@@ -561,6 +569,10 @@ impl Client {
     /// Starts reading a new selection; returns the write ends to keep open until the requests are sent
     fn selection(&mut self, offer: Option<ObjectId>) -> Vec<OwnedFd> {
         let Some((offer, types)) = offer.and_then(|id| self.state.offers.remove(&id)) else { return Vec::new() };
+        if !self.record {
+            offer.destroy();
+            return Vec::new();
+        }
         let mut held = Vec::new();
         if let Some(wanted) = offer::wanted(&types) {
             let mut parts = Vec::new();
@@ -596,7 +608,7 @@ impl Client {
     }
 
     /// Serves `parts` as the selection, under every type they answer to
-    fn copy(&mut self, parts: Vec<(String, Vec<u8>)>) -> bool {
+    fn copy(&mut self, id: i64, parts: Vec<(String, Vec<u8>)>) -> bool {
         if parts.is_empty() {
             return false;
         }
@@ -627,7 +639,7 @@ impl Client {
                 }
             }
         }
-        self.served.insert(source.id(), Served { source, data });
+        self.served.insert(source.id(), Served { id, source, data });
         true
     }
 
@@ -639,6 +651,51 @@ impl Client {
             self.writes.push(write);
         }
     }
+}
+
+/// Only serves; it has no one to tell about copies
+struct Holder(crate::compositor::Waker);
+
+impl Host for Holder {
+    fn waker_fd(&self) -> RawFd {
+        self.0.fd()
+    }
+
+    fn drain_waker(&self) {
+        self.0.drain();
+    }
+
+    fn wanted(&self) -> bool {
+        false
+    }
+
+    fn copies(&self) -> Vec<Copy> {
+        Vec::new()
+    }
+
+    fn captured(&self, _: Vec<(String, Vec<u8>)>, _: i64) {}
+
+    fn released(&self, _: i64) {}
+}
+
+/// Serves `parts` as the selection of the compositor `vars` locate until something else is copied,
+/// calling `ready` once the compositor took it
+pub fn hold(
+    vars: &BTreeMap<String, String>,
+    parts: Vec<(String, Vec<u8>)>,
+    ready: impl FnOnce(),
+) -> Result<(), String> {
+    let mut client = connect(vars).map_err(|error| match error {
+        ConnectError::Unsupported => "the compositor offers no data-control protocol".to_owned(),
+        ConnectError::Failed(error) => error,
+    })?;
+    client.record = false;
+    if !client.copy(0, parts) {
+        return Err("there is nothing to serve".into());
+    }
+    client.queue.roundtrip(&mut client.state).map_err(wayland)?;
+    ready();
+    client.run(&Holder(crate::compositor::Waker::new()))
 }
 
 impl Drop for Client {

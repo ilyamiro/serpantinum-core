@@ -1,7 +1,7 @@
 //! The command line client. It starts the daemon when needed and prints what it serves as JSON, so
 //! the shell reads it from a process's output with no D-Bus code of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -19,6 +19,7 @@ use zbus::names::{BusName, InterfaceName};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::Value;
 
+use crate::clipboard::{self, store::Store};
 use crate::compositor::{SESSION_VARS, Session};
 use crate::dbus::{
     BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE, CLIPBOARD_PATH, CLIPBOARD_VARS,
@@ -86,10 +87,20 @@ Commands:
   clipboard list OFFSET LIMIT   Print a page of the clipboard history, pinned entries first. The
                                 first list imports cliphist's history
   clipboard text ID             Print the whole text of an entry, as it is
-  clipboard copy ID             Make an entry the clipboard, served by the daemon
+  clipboard copy ID             Make an entry the clipboard, served by the daemon, or by a process
+                                of its own when the daemon follows no clipboard. ID may be a line
+                                of clipboard export
   clipboard pin ID              Pin or unpin an entry
   clipboard delete ID           Delete an entry
   clipboard wipe                Delete the whole history
+  clipboard export              Print the history as cliphist list does: an id, a tab and a
+                                preview per line, pinned entries first. Needs no daemon
+  clipboard decode [LINE]       Print an entry as it pastes on its own, as cliphist decode does,
+                                taking its id from LINE or from the first line of stdin, so
+                                export | fuzzel -d | serpantinum-core clipboard decode | wl-copy
+                                works. Needs no daemon
+  clipboard export-db PATH      Write the history to a new cliphist database at PATH, which must
+                                not exist yet. Needs no daemon
   notify [OPTIONS] SUMMARY [BODY]
                                 Show a desktop notification. Options: --app NAME, --icon ICON
                                 (a name or a path), --urgency low|normal|critical, and
@@ -97,7 +108,8 @@ Commands:
                                 of the one clicked, or nothing when the notification closes. Text
                                 after -- is never read as an option. Needs no daemon
 
-Every command except notify and clipboard text prints JSON, one object or array per line.
+Every command except notify and clipboard text, export and decode prints JSON, one object or array
+per line.
 
 Options:
   --cache-dir DIR  Where clipboard commands keep decoded images and pins
@@ -105,6 +117,8 @@ Options:
   -V, --version    Show the version";
 
 const WAIT: Duration = Duration::from_secs(2);
+/// The daemon may first hand the selection it serves to a holder
+const STOP_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Asks a little after a bucket should complete, so the sample is there
@@ -363,7 +377,7 @@ fn quit() -> Result<()> {
 
 fn stop(conn: &Connection) -> Result<()> {
     Proxy::new(conn, BUS_NAME, "/", CORE_INTERFACE)?.call_method("Quit", &())?;
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !running(conn)? {
             return Ok(());
@@ -742,7 +756,66 @@ fn default_cache_dir() -> PathBuf {
     })
 }
 
+fn open_store() -> Result<Store> {
+    Store::open(&clipboard::store_path(&launcher::home())).map_err(failed)
+}
+
+fn clipboard_vars() -> BTreeMap<String, String> {
+    CLIPBOARD_VARS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok().filter(|v| !v.is_empty())?)))
+        .collect()
+}
+
+/// Serves the parts framed on stdin as the selection until something else is copied, printing
+/// "ready" once the compositor took them
+fn hold_clipboard() -> Result<()> {
+    let mut input = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).map_err(failed)?;
+    let parts = clipboard::decode_parts(&input).ok_or_else(|| failed("the parts to hold are garbled"))?;
+    clipboard::wayland::hold(&clipboard_vars(), parts, || print("ready")).map_err(failed)
+}
+
+/// The commands that read the history file themselves, so they need neither the daemon nor the
+/// shell
+fn clipboard_offline(args: &[&str]) -> Option<Result<()>> {
+    let outcome = match args {
+        ["hold"] => hold_clipboard(),
+        ["export"] => open_store().and_then(|store| {
+            for line in clipboard::export_lines(&store).map_err(failed)? {
+                print(&line);
+            }
+            Ok(())
+        }),
+        ["decode", rest @ ..] if rest.len() <= 1 => (|| {
+            let line = match rest.first() {
+                Some(line) => line.to_string(),
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(failed)?;
+                    line
+                }
+            };
+            let id = clipboard::line_id(&line).ok_or_else(|| failed(format!("not an entry: {}", line.trim())))?;
+            let (_, data) = clipboard::primary(&open_store()?, id)
+                .map_err(failed)?
+                .ok_or_else(|| failed(format!("there is no entry {id}")))?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&data).and_then(|()| out.flush()).map_err(failed)
+        })(),
+        ["export-db", path] => open_store().and_then(|store| {
+            let items = clipboard::cliphist_items(&store).map_err(failed)?;
+            clipboard::cliphist::export(std::path::Path::new(path), &items).map_err(failed)
+        }),
+        _ => return None,
+    };
+    Some(outcome)
+}
+
 fn clipboard(args: &[&str], cache_dir: Option<&str>) -> Result<()> {
+    if let Some(outcome) = clipboard_offline(args) {
+        return outcome;
+    }
     let cache = cache_dir.map(PathBuf::from).unwrap_or_else(default_cache_dir).to_string_lossy().into_owned();
     let number = |text: &str| text.parse::<u32>().map_err(|_| usage(format!("not a number: {text}")));
     let conn = connect()?;
@@ -766,18 +839,31 @@ fn clipboard(args: &[&str], cache_dir: Option<&str>) -> Result<()> {
             let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
             Ok(())
         }),
-        ["copy", id] => {
+        ["copy", line] => {
+            let id = clipboard::line_id(line).ok_or_else(|| usage(format!("not an entry: {line}")))?;
             let copied = std::cell::Cell::new(false);
-            call("Copy", &|proxy| {
-                copied.set(proxy.call("Copy", &(*id,))?);
+            let _ = call("Copy", &|proxy| {
+                copied.set(proxy.call("Copy", &(id.to_string(),))?);
                 Ok(())
-            })?;
-            if copied.get() { Ok(()) } else { Err(failed(format!("cannot copy entry {id}"))) }
+            });
+            if copied.get() {
+                return Ok(());
+            }
+            let mut store = open_store()?;
+            let parts = store.parts(id).map_err(failed)?;
+            if parts.is_empty() {
+                return Err(failed(format!("there is no entry {id}")));
+            }
+            clipboard::spawn_hold(&clipboard_vars(), &parts).map_err(failed)?;
+            store.touch(id, clipboard::wayland::now_ms()).map_err(failed)?;
+            Ok(())
         }
         ["pin", id] => call("TogglePin", &|proxy| proxy.call("TogglePin", &(cache.as_str(), *id))),
         ["delete", id] => call("Delete", &|proxy| proxy.call("Delete", &(cache.as_str(), *id))),
         ["wipe"] => call("Wipe", &|proxy| proxy.call("Wipe", &(cache.as_str(),))),
-        _ => Err(usage("clipboard takes list OFFSET LIMIT, text ID, copy ID, pin ID, delete ID or wipe")),
+        _ => Err(usage(
+            "clipboard takes list OFFSET LIMIT, text ID, copy ID, pin ID, delete ID, wipe, export, decode [ID] or export-db PATH",
+        )),
     }
 }
 

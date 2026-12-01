@@ -7,6 +7,7 @@ pub mod offer;
 pub mod store;
 pub mod wayland;
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -25,6 +26,8 @@ const IMAGE_EXTENSIONS: &[&str] =
 const KEEP_IMAGES: usize = 100;
 /// How long a copy waits for the compositor connection
 pub const COPY_WAIT: Duration = Duration::from_secs(3);
+/// How long a holder may take to take the selection
+const HOLD_WAIT: Duration = Duration::from_millis(1500);
 const IMPORTED: &str = "cliphist-imported";
 
 fn percent_decode(text: &str) -> String {
@@ -218,6 +221,167 @@ pub fn wipe(store: &mut Store, cache: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What an entry pastes as on its own, as cliphist would have kept it: an image, else its text,
+/// else its file list
+pub fn primary(store: &Store, id: i64) -> Result<Option<(String, Vec<u8>)>, String> {
+    let Some(kind) = store.kind(id)? else { return Ok(None) };
+    if kind == Kind::Image {
+        return store.image(id);
+    }
+    for mime in [TEXT, offer::URI_LIST, "text/html"] {
+        if let Some(data) = store.part(id, mime)? {
+            return Ok(Some((mime.to_owned(), data)));
+        }
+    }
+    Ok(None)
+}
+
+/// The format, width and height of an image, named as cliphist names them
+pub fn image_info(data: &[u8]) -> Option<(String, u32, u32)> {
+    use image::ImageFormat::*;
+    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let name = match reader.format()? {
+        Png => "png",
+        Jpeg => "jpeg",
+        Gif => "gif",
+        Bmp => "bmp",
+        WebP => "webp",
+        Tiff => "tiff",
+        _ => return None,
+    };
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some((name.to_owned(), width, height))
+}
+
+/// A size as cliphist writes it: `27 KiB`
+fn size_text(size: usize) -> String {
+    let units = ["B", "KiB", "MiB"];
+    let (mut size, mut unit) = (size as f64, 0);
+    while size >= 1024.0 && unit < units.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.0} {}", units[unit])
+}
+
+/// An entry's line in `cliphist list` form: its id, a tab, and its preview
+fn cliphist_line(store: &Store, row: &store::Row) -> Result<Option<String>, String> {
+    let preview = if row.kind == Kind::Image {
+        let Some((mime, data)) = store.image(row.id)? else { return Ok(None) };
+        match image_info(&data) {
+            Some((format, width, height)) => {
+                format!("[[ binary data {} {format} {width}x{height} ]]", size_text(data.len()))
+            }
+            None => format!("[[ binary data {} {mime} ]]", size_text(data.len())),
+        }
+    } else {
+        row.preview.clone()
+    };
+    Ok(Some(format!("{}\t{preview}", row.id)))
+}
+
+/// The history as `cliphist list` prints it, pinned entries first, then newest first
+pub fn export_lines(store: &Store) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for row in store.list(0, usize::MAX >> 1)? {
+        lines.extend(cliphist_line(store, &row)?);
+    }
+    Ok(lines)
+}
+
+/// The entry id at the start of a `cliphist list` line, or the line itself as an id
+pub fn line_id(line: &str) -> Option<i64> {
+    line.trim_start().split(['\t', ' ']).next()?.trim().parse().ok()
+}
+
+/// The history as cliphist entries, renumbered oldest first, so cliphist lists them in the same
+/// order
+pub fn cliphist_items(store: &Store) -> Result<Vec<cliphist::Item>, String> {
+    let mut items = Vec::new();
+    for (row, used) in store.by_use()? {
+        let Some((mime, data)) = primary(store, row.id)? else { continue };
+        let image = if row.kind == Kind::Image { image_info(&data) } else { None };
+        let id = items.len() as u64 + 1;
+        items.push(cliphist::Item { id, data, timestamp: Some(used / 1000), mime: Some(mime), image });
+    }
+    Ok(items)
+}
+
+/// Parts framed for `clipboard hold`: each a 4-byte type length, the type, an 8-byte data length
+/// and the data
+pub fn encode_parts(parts: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (mime, data) in parts {
+        out.extend_from_slice(&(mime.len() as u32).to_le_bytes());
+        out.extend_from_slice(mime.as_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+pub fn decode_parts(mut bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut parts = Vec::new();
+    while !bytes.is_empty() {
+        let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let mime = std::str::from_utf8(bytes.get(4..4 + len)?).ok()?.to_owned();
+        bytes = &bytes[4 + len..];
+        let len = usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok()?;
+        let data = bytes.get(8..8usize.checked_add(len)?)?.to_vec();
+        bytes = &bytes[8 + len..];
+        parts.push((mime, data));
+    }
+    Some(parts)
+}
+
+/// Starts a `clipboard hold` process of its own that serves `parts` as the selection of the
+/// compositor `vars` locate until something else is copied, and waits until it does
+pub fn spawn_hold(vars: &BTreeMap<String, String>, parts: &[(String, Vec<u8>)]) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let mut command = Command::new(exe);
+    command.args(["clipboard", "hold"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    for name in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
+        match vars.get(name) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    // SAFETY: setsid is async-signal-safe, so it may run between fork and exec. A session of its own
+    // keeps the holder alive when whoever started it goes away.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| format!("cannot start a clipboard holder: {e}"))?;
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    let payload = encode_parts(parts);
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&payload);
+        }
+    });
+    let (tell, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = stdout.map(|out| BufReader::new(out).read_line(&mut line));
+        let _ = tell.send(matches!(read, Some(Ok(_))) && line.trim() == "ready");
+    });
+    let done = ready.recv_timeout(HOLD_WAIT).unwrap_or(false);
+    let _ = writer.join();
+    if done {
+        Ok(())
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("the clipboard holder did not take the selection".into())
+    }
 }
 
 /// The parts of a cliphist entry: its image, or its text
@@ -418,10 +582,88 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_cliphist_history_imports_with_its_kinds() {
+        let (dir, mut store, cache) = setup();
+        let db = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/clipboard/testdata/cliphist-master.db");
+        assert_eq!(import_cliphist(&mut store, &cache, &db).unwrap(), 152);
+        let items = page(&store, &cache, dir.path());
+        assert_eq!(items[0]["content"], "no type given");
+        assert_eq!(items[1]["content"], "utf8 string ✓");
+        assert_eq!(items[2]["type"], "image");
+        assert_eq!(items[3]["content"], "master entry 150");
+    }
+
+    #[test]
     fn a_missing_cliphist_history_still_counts_as_imported() {
         let (_dir, mut store, cache) = setup();
         assert_eq!(import_cliphist(&mut store, &cache, Path::new("/nonexistent/cliphist/db")).unwrap(), 0);
         assert_eq!(store.meta(IMPORTED).unwrap().as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn exports_read_like_cliphist() {
+        let (_dir, mut store, _cache) = setup();
+        let png = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(96, 40).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let text = record(&mut store, vec![(TEXT.into(), b"  two\n  lines ".to_vec())], 1).unwrap().unwrap();
+        let image = record(&mut store, vec![("image/png".into(), png.clone())], 2).unwrap().unwrap();
+        let files = record(
+            &mut store,
+            vec![
+                ("text/uri-list".into(), b"file:///a%20b".to_vec()),
+                ("x-special/gnome-copied-files".into(), b"copy".to_vec()),
+            ],
+            3,
+        )
+        .unwrap()
+        .unwrap();
+        let odd = record(&mut store, vec![("image/x-foo".into(), vec![1; 2000])], 4).unwrap().unwrap();
+        store.toggle_pin(text).unwrap();
+        let lines = export_lines(&store).unwrap();
+        assert_eq!(
+            lines,
+            [
+                format!("{text}\ttwo lines"),
+                format!("{odd}\t[[ binary data 2 KiB image/x-foo ]]"),
+                format!("{files}\t/a b"),
+                format!("{image}\t[[ binary data {} png 96x40 ]]", size_text(png.len())),
+            ]
+        );
+        assert_eq!(line_id(&lines[2]), Some(files));
+        assert_eq!(line_id(" 42 "), Some(42));
+        assert_eq!(line_id("x\t42"), None);
+        assert_eq!(primary(&store, image).unwrap(), Some(("image/png".into(), png)));
+        assert_eq!(primary(&store, files).unwrap(), Some(("text/uri-list".into(), b"file:///a%20b".to_vec())));
+        assert_eq!(primary(&store, 999).unwrap(), None);
+
+        let items = cliphist_items(&store).unwrap();
+        let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4], "renumbered oldest first");
+        assert_eq!(items[0].data, b"  two\n  lines ");
+        assert_eq!(items[1].image, Some(("png".to_owned(), 96, 40)));
+        assert_eq!(items[3].mime.as_deref(), Some("image/x-foo"));
+    }
+
+    #[test]
+    fn sizes_are_written_as_cliphist_writes_them() {
+        assert_eq!(size_text(500), "500 B");
+        assert_eq!(size_text(27812), "27 KiB");
+        assert_eq!(size_text(5 * 1024 * 1024), "5 MiB");
+    }
+
+    #[test]
+    fn parts_survive_the_holder_framing() {
+        let parts =
+            vec![(TEXT.to_owned(), b"hi".to_vec()), ("image/png".to_owned(), vec![0; 70_000]), ("x".into(), vec![])];
+        assert_eq!(decode_parts(&encode_parts(&parts)), Some(parts));
+        assert_eq!(decode_parts(&[]), Some(vec![]));
+        assert_eq!(decode_parts(&[9, 0, 0, 0, b'a']), None);
+        let mut cut = encode_parts(&[(TEXT.to_owned(), b"hello".to_vec())]);
+        cut.pop();
+        assert_eq!(decode_parts(&cut), None);
     }
 
     #[test]
