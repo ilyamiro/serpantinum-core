@@ -21,9 +21,10 @@ use zbus::zvariant::Value;
 
 use crate::compositor::{SESSION_VARS, Session};
 use crate::dbus::{
-    BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE, CLIPBOARD_PATH, COMPOSITOR_INTERFACE,
-    COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH, LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE,
-    NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH, SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
+    BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE, CLIPBOARD_PATH, CLIPBOARD_VARS,
+    COMPOSITOR_INTERFACE, COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH, LOCKS_INTERFACE, LOCKS_PATH,
+    NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH, SCREENTIME_VARS, SYSINFO_INTERFACE,
+    SYSINFO_PATH,
 };
 use crate::{launcher, monitors, notify, presets, screentime, system, wallpaper};
 
@@ -49,6 +50,9 @@ Commands:
   watch brightness              Print the brightness in percent and its backend now and on every change
   watch network                 Print NetworkManager's connectivity and every interface's first IPv4
                                 address and Wi-Fi frequency in MHz now and on every change
+  watch clipboard               Keep the clipboard history of the Wayland compositor in
+                                WAYLAND_DISPLAY while running, and print its revision and the
+                                protocol followed now and whenever the history changes
   watch idle MARKER             Serve org.freedesktop.ScreenSaver while running and print
                                 \"inhibit 1\" or \"inhibit 0\" when apps start or stop inhibiting idle,
                                 \"sleep\" and \"wake\" around sleep, and \"log ...\" lines. Reads
@@ -79,7 +83,10 @@ Commands:
                                 screenshots it no longer uses; widgets, which replaces the widgets
                                 snapshot of PRESET_PATH with the JSON and prints nothing; or delete.
                                 Needs no daemon
-  clipboard list OFFSET LIMIT   Print a page of the clipboard history
+  clipboard list OFFSET LIMIT   Print a page of the clipboard history, pinned entries first. The
+                                first list imports cliphist's history
+  clipboard text ID             Print the whole text of an entry, as it is
+  clipboard copy ID             Make an entry the clipboard, served by the daemon
   clipboard pin ID              Pin or unpin an entry
   clipboard delete ID           Delete an entry
   clipboard wipe                Delete the whole history
@@ -90,7 +97,7 @@ Commands:
                                 of the one clicked, or nothing when the notification closes. Text
                                 after -- is never read as an option. Needs no daemon
 
-Every command except notify prints JSON, one object or array per line.
+Every command except notify and clipboard text prints JSON, one object or array per line.
 
 Options:
   --cache-dir DIR  Where clipboard commands keep decoded images and pins
@@ -113,6 +120,7 @@ const HIDDEN_PROPERTIES: &[&str] = &["Samples", "Ready"];
 enum Lease {
     Every(Duration),
     Session,
+    Env(&'static [&'static str]),
     Plain,
 }
 
@@ -218,6 +226,12 @@ fn command(args: &[String]) -> Result<()> {
         ["watch", "compositor"] => watch(COMPOSITOR_PATH, COMPOSITOR_INTERFACE, Lease::Session),
         ["watch", "brightness"] => watch(BRIGHTNESS_PATH, BRIGHTNESS_INTERFACE, Lease::Plain),
         ["watch", "network"] => watch(NETWORK_PATH, NETWORK_INTERFACE, Lease::Plain),
+        ["watch", "clipboard"] => {
+            // The watcher holds the lease that records the clipboard, so it goes with the shell
+            // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+            watch(CLIPBOARD_PATH, CLIPBOARD_INTERFACE, Lease::Env(CLIPBOARD_VARS))
+        }
         ["brightness", rest @ ..] => brightness(rest),
         ["watch", "idle", marker] => watch_idle(marker),
         ["screentime", "track"] => track_screentime(),
@@ -422,6 +436,11 @@ fn subscribe(conn: &Connection, path: &str, interface: &str, lease: Lease) -> Re
         }
         Lease::Session => {
             proxy.call_method("Subscribe", &(Session::from_env().vars(),))?;
+        }
+        Lease::Env(names) => {
+            let env: HashMap<&str, String> =
+                names.iter().filter_map(|k| Some((*k, std::env::var(k).ok().filter(|v| !v.is_empty())?))).collect();
+            proxy.call_method("Subscribe", &(env,))?;
         }
         Lease::Plain => {
             proxy.call_method("Subscribe", &())?;
@@ -741,10 +760,24 @@ fn clipboard(args: &[&str], cache_dir: Option<&str>) -> Result<()> {
                 Ok(())
             })
         }
+        ["text", id] => call("Text", &|proxy| {
+            let text: String = proxy.call("Text", &(*id,))?;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+            Ok(())
+        }),
+        ["copy", id] => {
+            let copied = std::cell::Cell::new(false);
+            call("Copy", &|proxy| {
+                copied.set(proxy.call("Copy", &(*id,))?);
+                Ok(())
+            })?;
+            if copied.get() { Ok(()) } else { Err(failed(format!("cannot copy entry {id}"))) }
+        }
         ["pin", id] => call("TogglePin", &|proxy| proxy.call("TogglePin", &(cache.as_str(), *id))),
         ["delete", id] => call("Delete", &|proxy| proxy.call("Delete", &(cache.as_str(), *id))),
         ["wipe"] => call("Wipe", &|proxy| proxy.call("Wipe", &(cache.as_str(),))),
-        _ => Err(usage("clipboard takes list OFFSET LIMIT, pin ID, delete ID or wipe")),
+        _ => Err(usage("clipboard takes list OFFSET LIMIT, text ID, copy ID, pin ID, delete ID or wipe")),
     }
 }
 

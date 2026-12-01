@@ -1,7 +1,7 @@
 # serpantinum-core
 
 A daemon that serves system state, compositor state, network state, brightness, idle inhibition,
-screen time and clipboard history to the
+screen time and the clipboard history it keeps to the
 [Serpantinum](https://github.com/ilyamiro/serpantinum) shell over D-Bus. The same binary is its
 command line client, which prints everything as JSON, so the shell reads it from one long-running
 process instead of running scripts on a timer. It works on any compositor and needs only a session
@@ -28,7 +28,10 @@ serpantinum-core monitors                     # outputs in use with their size a
 serpantinum-core wallpaper index ~/Pictures/Wallpapers "$XDG_CACHE_HOME/serpantinum/wallpaper"
 serpantinum-core presets list "$XDG_STATE_HOME/serpantinum/presets" "$XDG_STATE_HOME/serpantinum/widgets"
 serpantinum-core system can-hibernate
-serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries
+serpantinum-core watch clipboard              # keep the clipboard history while running
+serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries, pinned ones first
+serpantinum-core clipboard text 42            # the whole text of an entry
+serpantinum-core clipboard copy 42            # make an entry the clipboard again
 serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
@@ -92,9 +95,21 @@ screenshots the old file used and the new one does not. `widgets` replaces the w
 `PRESET_PATH` with the JSON and prints nothing, `delete` removes a preset and its screenshots, and
 `list` only lists. Files are written through a temporary file and a rename.
 
-The clipboard commands read the history from [cliphist](https://github.com/sentriz/cliphist), which
-must be installed. Decoded images and pins are kept in `--cache-dir`, by default
-`$XDG_CACHE_HOME/serpantinum/clipboard`.
+The clipboard history is kept by the daemon while `watch clipboard` runs. It follows the clipboard of
+the compositor in the watcher's `WAYLAND_DISPLAY` over `ext-data-control-v1`, or
+`wlr-data-control-unstable-v1` where only that is offered, reading every new selection without
+blocking: a source gets 5 seconds and 64 MiB, and each type it sent whole is kept. Of a copy it keeps
+the text, the files (`text/uri-list` with file managers' copy or cut markers), the HTML and one
+image, and copying an entry back serves all of them under every name they answer to, from the
+daemon, which keeps serving it after the watcher leaves. Selections marked as a password manager's
+secret (`x-kde-passwordManagerHint`) and the primary selection are never read, and copies the
+daemon serves itself are not recorded again. A copy seen before moves up instead of repeating.
+
+The history is `$XDG_STATE_HOME/serpantinum/clipboard/history.sqlite`, readable by its owner only,
+with deleted entries overwritten in the file. It keeps the newest 750 unpinned entries, within 512 MiB.
+The first `clipboard list` imports cliphist's history once, reading its bbolt database directly, with
+the pins the shell kept for it. Images are written into `--cache-dir`, by default
+`$XDG_CACHE_HOME/serpantinum/clipboard`, for the shell to show.
 
 ## D-Bus
 
@@ -103,7 +118,7 @@ must be installed. Decoded images and pins are kept in `--cache-dir`, by default
 | `/`          | `org.serpantinum.Core`           | `Quit()`, `Version`                                                                                             |
 | `/sysinfo`   | `org.serpantinum.Core.SysInfo`   | `Subscribe(u interval_ms)`, `Unsubscribe()`, `Cpu`, `RamPercent`, `RamGb`, `Temp`, `NetRx`, `NetTx`, `DiskPercent`, `DiskUsedGb`, `DiskTotalGb`, `Samples` |
 | `/locks`     | `org.serpantinum.Core.Locks`     | `Subscribe(u interval_ms)`, `Unsubscribe()`, `CapsLock`, `NumLock`                                              |
-| `/clipboard` | `org.serpantinum.Core.Clipboard` | `List(s cache_dir, u offset, u limit) → s`, `TogglePin(s cache_dir, s id)`, `Delete(s cache_dir, s id)`, `Wipe(s cache_dir)` |
+| `/clipboard` | `org.serpantinum.Core.Clipboard` | `Subscribe(a{ss} env)`, `Unsubscribe()`, `List(s cache_dir, u offset, u limit) → s`, `Text(s id) → s`, `Copy(s id) → b`, `TogglePin(s cache_dir, s id)`, `Delete(s cache_dir, s id)`, `Wipe(s cache_dir)`, `Backend`, `Revision`, `Ready` |
 | `/compositor` | `org.serpantinum.Core.Compositor` | `Subscribe(a{ss} session)`, `Unsubscribe()`, `Name`, `Ready`, `Workspaces`, `Windows`, `Keyboard` (the last three JSON text) |
 | `/brightness` | `org.serpantinum.Core.Brightness` | `Subscribe()`, `Unsubscribe()`, `Get() → i`, `Set(u percent) → i`, `Step(b up) → i`, `Backend`, `Percent`, `Ready` |
 | `/idle` | `org.serpantinum.Core.Idle` | `Subscribe(s marker)`, `Unsubscribe()`, `SetSleepLock(b)`, `Inhibited`; signals `Sleep`, `Wake`, `Log(s)` |

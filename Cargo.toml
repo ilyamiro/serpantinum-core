@@ -17,6 +17,8 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 # The pure-Rust backend, so the binary links only glibc and needs no libwayland at run time
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = "5"
 
 [dev-dependencies]

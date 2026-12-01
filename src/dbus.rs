@@ -1,10 +1,10 @@
 //! The objects served on the session bus. Feeds sample only while some client holds a lease,
 //! taken with `Subscribe` and ended by `Unsubscribe` or by the client leaving the bus.
 
-use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::collections::{BTreeMap, HashMap};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
@@ -13,7 +13,7 @@ use zbus::zvariant::Value;
 use zbus::{fdo, interface};
 
 use crate::brightness::{self, Backend, Change, Ddc};
-use crate::clipboard;
+use crate::clipboard::{self, store::Store, wayland};
 use crate::compositor::{self, Session, Waker};
 use crate::history::{self, History};
 use crate::idle::{self, Event, Inhibition, SleepLock};
@@ -1362,28 +1362,278 @@ impl Compositor {
     }
 }
 
-pub struct Clipboard {
-    pub home: PathBuf,
+/// The variables that locate the Wayland compositor whose clipboard is followed
+pub const CLIPBOARD_VARS: &[&str] = &["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+
+struct ClipboardState {
+    backend: &'static str,
+    ready: bool,
+    connected: bool,
+    revision: u64,
+}
+
+impl ClipboardState {
+    fn properties(&self) -> Properties {
+        vec![("Backend", self.backend.into()), ("Ready", self.ready.into()), ("Revision", self.revision.into())]
+    }
+}
+
+pub struct ClipboardFeed {
+    pub leases: Leases,
+    vars: Mutex<BTreeMap<String, String>>,
+    waker: Waker,
+    home: PathBuf,
+    path: PathBuf,
+    store: Mutex<Option<Store>>,
+    copies: Mutex<Vec<wayland::Copy>>,
+    state: Mutex<ClipboardState>,
+    bus: OnceLock<zbus::blocking::Connection>,
+}
+
+impl ClipboardFeed {
+    pub fn new(home: PathBuf) -> Arc<ClipboardFeed> {
+        Arc::new(ClipboardFeed {
+            leases: Leases::default(),
+            vars: Mutex::default(),
+            waker: Waker::new(),
+            path: clipboard::store_path(&home),
+            home,
+            store: Mutex::new(None),
+            copies: Mutex::default(),
+            state: Mutex::new(ClipboardState { backend: "none", ready: false, connected: false, revision: 0 }),
+            bus: OnceLock::new(),
+        })
+    }
+
+    pub fn remove(&self, owner: &str) {
+        self.leases.remove(owner);
+        self.waker.wake();
+    }
+
+    /// Follows the clipboard of the compositor `vars` locate; the latest subscriber's win
+    pub fn add(&self, owner: &str, vars: HashMap<String, String>) {
+        let vars = vars.into_iter().filter(|(k, v)| CLIPBOARD_VARS.contains(&k.as_str()) && !v.is_empty()).collect();
+        *self.vars.lock().unwrap() = vars;
+        self.leases.add(owner, MIN_INTERVAL);
+        self.waker.wake();
+    }
+
+    fn publish(&self, update: impl FnOnce(&mut ClipboardState)) {
+        let changes = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.properties();
+            update(&mut state);
+            changed(before, state.properties())
+        };
+        if let Some(bus) = self.bus.get() {
+            emit(bus, CLIPBOARD_PATH, CLIPBOARD_INTERFACE, changes);
+        }
+    }
+
+    /// Runs `f` on the history, opening it first when needed
+    fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        let mut store = self.store.lock().unwrap();
+        if store.is_none() {
+            *store = Some(Store::open(&self.path)?);
+        }
+        f(store.as_mut().unwrap())
+    }
+
+    /// Runs `f` on the history and signals a new revision when it reports a change
+    fn change(&self, f: impl FnOnce(&mut Store) -> Result<bool, String>) -> fdo::Result<bool> {
+        let changed = self.with_store(f).map_err(fdo::Error::Failed)?;
+        if changed {
+            self.publish(|s| s.revision += 1);
+        }
+        Ok(changed)
+    }
+
+    fn list(&self, cache: &Path, offset: u32, limit: u32) -> fdo::Result<String> {
+        let db = clipboard::cliphist::db_path(&self.home);
+        let mut imported = 0;
+        let page = self
+            .with_store(|store| {
+                imported = clipboard::import_cliphist(store, cache, &db)?;
+                clipboard::list(store, cache, &self.home, offset as usize, limit as usize)
+            })
+            .map_err(fdo::Error::Failed)?;
+        if imported > 0 {
+            self.publish(|s| s.revision += 1);
+        }
+        Ok(page)
+    }
+
+    /// Makes entry `id` the selection; false when there is no such entry or no compositor to serve it
+    fn copy(&self, id: i64) -> fdo::Result<bool> {
+        let parts = self.with_store(|store| store.parts(id)).map_err(fdo::Error::Failed)?;
+        if parts.is_empty() || !self.state.lock().unwrap().connected {
+            return Ok(false);
+        }
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.copies.lock().unwrap().push(wayland::Copy { parts, asked: Instant::now(), reply });
+        self.waker.wake();
+        if !answer.recv_timeout(clipboard::COPY_WAIT).unwrap_or(false) {
+            return Ok(false);
+        }
+        self.change(|store| store.touch(id, wayland::now_ms()))?;
+        Ok(true)
+    }
+
+    fn current(&self, vars: &BTreeMap<String, String>) -> bool {
+        self.leases.active() && *self.vars.lock().unwrap() == *vars
+    }
+
+    /// Follows the clipboard while anyone watches, and connects again a second after it goes away
+    pub fn run(&self, bus: &zbus::blocking::Connection) {
+        let _ = self.bus.set(bus.clone());
+        loop {
+            self.leases.wait_interval();
+            let vars = self.vars.lock().unwrap().clone();
+            match wayland::connect(&vars) {
+                Ok(mut client) => {
+                    let backend = client.backend();
+                    self.publish(|s| {
+                        s.backend = backend;
+                        s.ready = true;
+                        s.connected = true;
+                    });
+                    let host = ClipboardHost { feed: self, vars: &vars };
+                    if let Err(error) = client.run(&host) {
+                        eprintln!("serpantinum-core: lost the clipboard: {error}");
+                    }
+                    self.publish(|s| s.connected = false);
+                }
+                Err(wayland::ConnectError::Unsupported) => {
+                    self.publish(|s| {
+                        s.backend = "none";
+                        s.ready = true;
+                    });
+                    while self.current(&vars) {
+                        if locks::wait_readable(&[self.waker.fd()]).is_some() {
+                            self.waker.drain();
+                        }
+                    }
+                }
+                Err(wayland::ConnectError::Failed(error)) => {
+                    eprintln!("serpantinum-core: cannot follow the clipboard: {error}");
+                }
+            }
+            for copy in self.copies.lock().unwrap().drain(..) {
+                let _ = copy.reply.send(false);
+            }
+            if self.current(&vars) {
+                self.leases.sleep(RECONNECT);
+            }
+        }
+    }
+}
+
+struct ClipboardHost<'a> {
+    feed: &'a ClipboardFeed,
+    vars: &'a BTreeMap<String, String>,
+}
+
+impl wayland::Host for ClipboardHost<'_> {
+    fn waker_fd(&self) -> RawFd {
+        self.feed.waker.fd()
+    }
+
+    fn drain_waker(&self) {
+        self.feed.waker.drain();
+    }
+
+    fn wanted(&self) -> bool {
+        self.feed.current(self.vars)
+    }
+
+    fn copies(&self) -> Vec<wayland::Copy> {
+        std::mem::take(&mut *self.feed.copies.lock().unwrap())
+    }
+
+    fn captured(&self, parts: Vec<(String, Vec<u8>)>, at: i64) {
+        match self.feed.change(|store| clipboard::record(store, parts, at).map(|id| id.is_some())) {
+            Ok(_) => {}
+            Err(error) => eprintln!("serpantinum-core: cannot keep a copy: {error}"),
+        }
+    }
+}
+
+pub struct Clipboard(pub Arc<ClipboardFeed>);
+
+fn entry_id(id: &str) -> fdo::Result<i64> {
+    id.trim().parse().map_err(|_| fdo::Error::InvalidArgs(format!("not an entry id: {id}")))
 }
 
 #[interface(name = "org.serpantinum.Core.Clipboard")]
 impl Clipboard {
-    /// A page of the history as a JSON array; images are decoded into `cache_dir`
-    async fn list(&self, cache_dir: String, offset: u32, limit: u32) -> String {
-        let home = self.home.clone();
-        blocking::unblock(move || clipboard::list(Path::new(&cache_dir), &home, offset as usize, limit as usize)).await
+    /// Follows the clipboard of the compositor `env` locates (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`)
+    /// until this client unsubscribes
+    fn subscribe(&self, #[zbus(header)] header: Header<'_>, env: HashMap<String, String>) -> fdo::Result<()> {
+        self.0.add(&owner(&header)?, env);
+        Ok(())
     }
 
-    async fn toggle_pin(&self, cache_dir: String, id: String) {
-        blocking::unblock(move || clipboard::toggle_pin(Path::new(&cache_dir), &id)).await
+    fn unsubscribe(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
+        self.0.remove(&owner(&header)?);
+        Ok(())
     }
 
-    async fn delete(&self, cache_dir: String, id: String) {
-        blocking::unblock(move || clipboard::delete(Path::new(&cache_dir), &id)).await
+    /// A page of the history as a JSON array, pinned entries first; images are written into
+    /// `cache_dir`. The first call imports cliphist's history.
+    async fn list(&self, cache_dir: String, offset: u32, limit: u32) -> fdo::Result<String> {
+        let feed = self.0.clone();
+        blocking::unblock(move || feed.list(Path::new(&cache_dir), offset, limit)).await
     }
 
-    async fn wipe(&self, cache_dir: String) {
-        blocking::unblock(move || clipboard::wipe(Path::new(&cache_dir))).await
+    /// The whole text of an entry; empty for images
+    async fn text(&self, id: String) -> fdo::Result<String> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.with_store(|store| store.text(id)).map(Option::unwrap_or_default))
+            .await
+            .map_err(fdo::Error::Failed)
+    }
+
+    /// Makes an entry the selection, served by core, and moves it to the top
+    async fn copy(&self, id: String) -> fdo::Result<bool> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.copy(id)).await
+    }
+
+    async fn toggle_pin(&self, _cache_dir: String, id: String) -> fdo::Result<()> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.change(|store| store.toggle_pin(id))).await.map(|_| ())
+    }
+
+    async fn delete(&self, cache_dir: String, id: String) -> fdo::Result<()> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.change(|store| clipboard::delete(store, Path::new(&cache_dir), id)))
+            .await
+            .map(|_| ())
+    }
+
+    async fn wipe(&self, cache_dir: String) -> fdo::Result<()> {
+        let feed = self.0.clone();
+        blocking::unblock(move || feed.change(|store| clipboard::wipe(store, Path::new(&cache_dir)).map(|()| true)))
+            .await
+            .map(|_| ())
+    }
+
+    /// The protocol the clipboard is followed over, or none
+    #[zbus(property)]
+    fn backend(&self) -> String {
+        self.0.state.lock().unwrap().backend.to_owned()
+    }
+
+    /// Counts changes of the history
+    #[zbus(property)]
+    fn revision(&self) -> u64 {
+        self.0.state.lock().unwrap().revision
+    }
+
+    /// False until the compositor was first asked
+    #[zbus(property)]
+    fn ready(&self) -> bool {
+        self.0.state.lock().unwrap().ready
     }
 }
 

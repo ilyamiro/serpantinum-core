@@ -25,8 +25,9 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::dbus::{
     BRIGHTNESS_PATH, BUS_NAME, BrightnessControl, BrightnessFeed, CLIPBOARD_PATH, COMPOSITOR_PATH, Clipboard,
-    Compositor, CompositorFeed, Core, IDLE_PATH, Idle, IdleFeed, LOCKS_PATH, LockFeed, LockState, NETWORK_PATH,
-    Network, NetworkFeed, SCREENTIME_PATH, SYSINFO_PATH, ScreenSaver, ScreenTime, ScreenTimeFeed, SysFeed, SysInfo,
+    ClipboardFeed, Compositor, CompositorFeed, Core, IDLE_PATH, Idle, IdleFeed, LOCKS_PATH, LockFeed, LockState,
+    NETWORK_PATH, Network, NetworkFeed, SCREENTIME_PATH, SYSINFO_PATH, ScreenSaver, ScreenTime, ScreenTimeFeed,
+    SysFeed, SysInfo,
 };
 
 enum Outcome {
@@ -69,12 +70,13 @@ fn run() -> Result<Outcome, String> {
     let network = NetworkFeed::new();
     let screentime = ScreenTimeFeed::new(compositor.clone());
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let clipboard = ClipboardFeed::new(home);
 
     let server = bus.object_server();
     server.at("/", Core).map_err(|e| e.to_string())?;
     server.at(SYSINFO_PATH, SysInfo(sysinfo.clone())).map_err(|e| e.to_string())?;
     server.at(LOCKS_PATH, LockState(locks.clone())).map_err(|e| e.to_string())?;
-    server.at(CLIPBOARD_PATH, Clipboard { home }).map_err(|e| e.to_string())?;
+    server.at(CLIPBOARD_PATH, Clipboard(clipboard.clone())).map_err(|e| e.to_string())?;
     server.at(BRIGHTNESS_PATH, BrightnessControl(brightness.clone())).map_err(|e| e.to_string())?;
     server.at(IDLE_PATH, Idle(idle.clone())).map_err(|e| e.to_string())?;
     for path in idle::SCREENSAVER_PATHS {
@@ -133,6 +135,11 @@ fn run() -> Result<Outcome, String> {
         std::thread::spawn(move || feed.run(&bus));
     }
 
+    {
+        let (feed, bus) = (clipboard.clone(), bus.clone());
+        std::thread::spawn(move || feed.run(&bus));
+    }
+
     for signal in departures {
         let Ok(args) = signal.args() else { continue };
         if args.new_owner().is_none() {
@@ -143,6 +150,7 @@ fn run() -> Result<Outcome, String> {
             idle.remove(args.name());
             network.remove(args.name());
             screentime.leases.remove(args.name());
+            clipboard.remove(args.name());
         }
     }
     Err("lost the session bus".to_owned())
