@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "serpantinum-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blocking",
  "image",
