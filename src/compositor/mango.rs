@@ -8,7 +8,7 @@ use serde_json::{Map, Value as Json, json};
 
 use super::{Adapter, Lines, Session, State, index_map, missing, unix};
 
-const STREAMS: [&str; 3] = ["watch all-tags", "watch all-clients", "watch keyboardlayout"];
+const STREAMS: [&str; 4] = ["watch all-tags", "watch all-clients", "watch keyboardlayout", "watch all-monitors"];
 
 /// The tags of every monitor as the shell's MangoState kept them
 pub fn tags(payload: &Json) -> Json {
@@ -52,6 +52,13 @@ pub fn tags(payload: &Json) -> Json {
     })
 }
 
+/// The name of the monitor that has focus, empty when none is marked active
+pub fn focused_output(payload: &Json) -> String {
+    let monitors = payload.get("monitors").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+    let focused = monitors.iter().find(|m| m.get("active") == Some(&Json::Bool(true)));
+    focused.and_then(|m| m.get("name")).and_then(Json::as_str).unwrap_or_default().to_owned()
+}
+
 /// The reply to one `get` command
 pub fn request(session: &Session, command: &str) -> io::Result<Json> {
     let path = session.get("MANGO_INSTANCE_SIGNATURE").ok_or_else(|| missing("MANGO_INSTANCE_SIGNATURE"))?;
@@ -63,6 +70,7 @@ pub fn request(session: &Session, command: &str) -> io::Result<Json> {
 pub struct Mango {
     streams: Vec<Lines>,
     state: State,
+    focused: String,
 }
 
 impl Mango {
@@ -78,12 +86,13 @@ impl Mango {
             })
             .collect::<io::Result<Vec<Lines>>>()?;
         let state = State { windows: json!([]), ..State::default() };
-        Ok(Mango { streams, state })
+        Ok(Mango { streams, state, focused: String::new() })
     }
 
     fn take(&mut self, index: usize, payload: Json) {
         match index {
             0 => self.state.workspaces = tags(&payload),
+            3 => self.focused = focused_output(&payload),
             1 => {
                 self.state.windows = payload.get("clients").cloned().filter(Json::is_array).unwrap_or_else(|| json!([]))
             }
@@ -96,6 +105,7 @@ impl Mango {
                 self.state.keyboard = json!({ "layout": layout, "layouts": [], "index": 0 });
             }
         }
+        self.state.workspaces["focusedOutput"] = self.focused.clone().into();
     }
 }
 
@@ -154,12 +164,25 @@ mod tests {
 
     #[test]
     fn layout_and_clients_are_taken_as_sent() {
-        let mut mango = Mango { streams: Vec::new(), state: State::default() };
+        let mut mango = Mango { streams: Vec::new(), state: State::default(), focused: String::new() };
         mango.take(1, json!({"clients": [{"id": 1, "appid": "foot"}]}));
         mango.take(2, json!({"layout": "English (US)"}));
         assert_eq!(mango.state.windows, json!([{"id": 1, "appid": "foot"}]));
         assert_eq!(mango.state.keyboard["layout"], "English (US)");
         mango.take(2, json!({"layout": ""}));
         assert_eq!(mango.state.keyboard["layout"], "US");
+    }
+
+    #[test]
+    fn the_active_monitor_is_the_focused_output_and_survives_tag_updates() {
+        let mut mango = Mango { streams: Vec::new(), state: State::default(), focused: String::new() };
+        mango.take(3, json!({"monitors": [{"name": "DP-1", "active": false}, {"name": "HDMI-A-1", "active": true}]}));
+        assert_eq!(mango.state.workspaces["focusedOutput"], "HDMI-A-1");
+        mango.take(0, json!({"all_tags": [{"monitor": "DP-1", "tags": [{"index": 1, "is_active": true}]}]}));
+        assert_eq!(mango.state.workspaces["focusedOutput"], "HDMI-A-1");
+        assert_eq!(mango.state.workspaces["tagCount"], 1);
+        mango.take(3, json!({"monitors": [{"name": "DP-1", "active": false}]}));
+        assert_eq!(mango.state.workspaces["focusedOutput"], "");
+        assert_eq!(focused_output(&json!({})), "");
     }
 }
