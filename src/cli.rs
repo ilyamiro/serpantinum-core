@@ -19,13 +19,14 @@ use zbus::names::{BusName, InterfaceName};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::Value;
 
+use crate::bluetooth::BLUETOOTH_VARS;
 use crate::clipboard::{self, store::Store};
 use crate::compositor::{SESSION_VARS, Session};
 use crate::dbus::{
-    BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE, CLIPBOARD_PATH, CLIPBOARD_VARS,
-    COMPOSITOR_INTERFACE, COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH, LOCKS_INTERFACE, LOCKS_PATH,
-    NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH, SCREENTIME_VARS, SYSINFO_INTERFACE,
-    SYSINFO_PATH,
+    BLUETOOTH_INTERFACE, BLUETOOTH_PATH, BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE,
+    CLIPBOARD_PATH, CLIPBOARD_VARS, COMPOSITOR_INTERFACE, COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH,
+    LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH,
+    SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
 use crate::{launcher, monitors, notify, presets, screentime, system, wallpaper};
 
@@ -63,6 +64,7 @@ Commands:
   brightness set PERCENT        Set the brightness
   brightness raise|lower        Raise or lower the brightness by 5 percent
   brightness backend            Print backlight, ddc or none
+  bluetooth agent               Register a BlueZ pairing agent while running
   screentime track              Count the focused app's screen time while running
   screentime stats [DATE]       Print the screen time statistics of DATE (YYYY-MM-DD, default today);
                                 --app CLASS for one app, --db-dir DIR for another database
@@ -247,6 +249,7 @@ fn command(args: &[String]) -> Result<()> {
             watch(CLIPBOARD_PATH, CLIPBOARD_INTERFACE, Lease::Env(CLIPBOARD_VARS))
         }
         ["brightness", rest @ ..] => brightness(rest),
+        ["bluetooth", "agent"] => run_bluetooth_agent(),
         ["watch", "idle", marker] => watch_idle(marker),
         ["screentime", "track"] => track_screentime(),
         ["launcher", "rank"] => {
@@ -661,6 +664,34 @@ fn watch_idle(marker: &str) -> Result<()> {
                 }
             }
             _ => {}
+        }
+    }
+    Err(failed("lost the session bus"))
+}
+
+fn run_bluetooth_agent() -> Result<()> {
+    // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    let conn = connect()?;
+    start(&conn)?;
+    let owners = DBusProxy::new(&conn)?.receive_name_owner_changed_with_args(&[(0, BUS_NAME)])?;
+    let env: HashMap<String, String> =
+        BLUETOOTH_VARS.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    let subscribe = || -> Result<()> {
+        Proxy::new(&conn, BUS_NAME, BLUETOOTH_PATH, BLUETOOTH_INTERFACE)?.call_method("Subscribe", &(&env,))?;
+        Ok(())
+    };
+    subscribe()?;
+    for signal in owners {
+        let Ok(args) = signal.args() else { continue };
+        let outcome = if args.new_owner().is_some() {
+            subscribe()
+        } else {
+            sleep(RESTART_DELAY);
+            start(&conn)
+        };
+        if let Err(Error::Failed(message) | Error::Usage(message)) = outcome {
+            eprintln!("serpantinum-core: {message}");
         }
     }
     Err(failed("lost the session bus"))

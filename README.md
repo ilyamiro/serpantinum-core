@@ -18,6 +18,7 @@ serpantinum-core watch locks                  # Caps Lock and Num Lock, now and 
 serpantinum-core watch compositor             # Sway, Niri, Mango or Umbriel workspaces, windows and layout
 serpantinum-core watch brightness             # brightness in percent and its backend
 serpantinum-core watch network                # connectivity, IPv4 addresses and Wi-Fi frequencies
+serpantinum-core bluetooth agent              # register a BlueZ pairing agent while running
 serpantinum-core brightness set 40            # also get, raise, lower and backend
 serpantinum-core watch idle "$XDG_RUNTIME_DIR/serpantinum/lock/locked"
 serpantinum-core screentime track             # count screen time while running
@@ -84,6 +85,13 @@ connected Wi-Fi, its frequency in MHz. Addresses and frequencies come from the k
 rtnetlink and nl80211, so they work under iwd or systemd-networkd too, and their changes arrive as
 netlink events, so nothing is polled.
 
+`bluetooth agent` registers an `org.bluez.Agent1` pairing agent (`DisplayYesNo`) on the system bus
+as BlueZ's default agent while it runs, and unregisters it on exit. Confirmation, authorization and
+displayed passkey/PIN requests are shown as desktop notifications with Accept and Reject buttons
+(never auto-accepted, rejected when locked, timed out or dismissed), and the agent automatically
+re-registers whenever `org.bluez` starts or restarts. On GNOME and KDE desktops it skips
+registration so it does not displace the desktop's own agent.
+
 `wallpaper index` lists the images (JPEG, PNG, WebP, GIF, BMP) and videos in a folder with each
 image's average colour and colour bucket, and a poster frame of each video made with `ffmpeg`.
 Images the decoders here cannot read go to ImageMagick's `magick` or `convert` when installed.
@@ -145,6 +153,7 @@ the pins the shell kept for it. Images are written into `--cache-dir`, by defaul
 | `/brightness` | `org.serpantinum.Core.Brightness` | `Subscribe()`, `Unsubscribe()`, `Get() → i`, `Set(u percent) → i`, `Step(b up) → i`, `Backend`, `Percent`, `Ready` |
 | `/idle` | `org.serpantinum.Core.Idle` | `Subscribe(s marker)`, `Unsubscribe()`, `SetSleepLock(b)`, `Inhibited`; signals `Sleep`, `Wake`, `Log(s)` |
 | `/network` | `org.serpantinum.Core.Network` | `Subscribe()`, `Unsubscribe()`, `Connectivity`, `Interfaces` (JSON text), `Ready` |
+| `/bluetooth` | `org.serpantinum.Core.Bluetooth` | `Subscribe(a{ss} env)`, `Unsubscribe()` |
 | `/screentime` | `org.serpantinum.Core.ScreenTime` | `Subscribe(a{ss} env)`, `Unsubscribe()` |
 | `/org/freedesktop/ScreenSaver`, `/ScreenSaver` | `org.freedesktop.ScreenSaver` | `Inhibit`, `UnInhibit`, `SimulateUserActivity`, `GetActive`, while `watch idle` runs |
 

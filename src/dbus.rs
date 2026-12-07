@@ -12,6 +12,7 @@ use zbus::message::Header;
 use zbus::zvariant::Value;
 use zbus::{fdo, interface};
 
+use crate::bluetooth::{self, Event as BluetoothEvent, PendingTracker};
 use crate::brightness::{self, Backend, Change, Ddc};
 use crate::clipboard::{self, store::Store, wayland};
 use crate::compositor::{self, Session, Waker};
@@ -41,6 +42,8 @@ pub const COMPOSITOR_PATH: &str = "/compositor";
 pub const COMPOSITOR_INTERFACE: &str = "org.serpantinum.Core.Compositor";
 pub const NETWORK_PATH: &str = "/network";
 pub const NETWORK_INTERFACE: &str = "org.serpantinum.Core.Network";
+pub const BLUETOOTH_PATH: &str = "/bluetooth";
+pub const BLUETOOTH_INTERFACE: &str = "org.serpantinum.Core.Bluetooth";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PRIMING: Duration = Duration::from_millis(250);
@@ -1005,15 +1008,17 @@ impl ScreenTimeFeed {
 
 pub struct Core {
     pub clipboard: Arc<ClipboardFeed>,
+    pub bluetooth: Arc<BluetoothFeed>,
 }
 
 #[interface(name = "org.serpantinum.Core")]
 impl Core {
     fn quit(&self) {
         let clipboard = self.clipboard.clone();
-        // Exits once the reply is on its way, handing a served selection on first
+        let bluetooth = self.bluetooth.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
+            bluetooth.shutdown();
             clipboard.hand_off();
             std::process::exit(0);
         });
@@ -1660,10 +1665,214 @@ impl Clipboard {
         self.0.state.lock().unwrap().revision
     }
 
-    /// False until the compositor was first asked
     #[zbus(property)]
     fn ready(&self) -> bool {
         self.0.state.lock().unwrap().ready
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BluetoothRegistration {
+    Idle,
+    Registered,
+    WaitingForBlueZ,
+    RetryAfterError,
+}
+
+pub struct BluetoothFeed {
+    pub leases: Leases,
+    env: Arc<Mutex<HashMap<String, String>>>,
+    pending: Arc<PendingTracker>,
+    events: Mutex<std::sync::mpsc::Sender<BluetoothEvent>>,
+    receiver: Mutex<Option<std::sync::mpsc::Receiver<BluetoothEvent>>>,
+    system: Mutex<Option<zbus::blocking::Connection>>,
+}
+
+impl BluetoothFeed {
+    pub fn new() -> Arc<BluetoothFeed> {
+        let (events, receiver) = std::sync::mpsc::channel();
+        Arc::new(BluetoothFeed {
+            leases: Leases::default(),
+            env: Arc::default(),
+            pending: Arc::default(),
+            events: Mutex::new(events),
+            receiver: Mutex::new(Some(receiver)),
+            system: Mutex::new(None),
+        })
+    }
+
+    fn notify(&self, event: BluetoothEvent) {
+        let _ = self.events.lock().unwrap().send(event);
+    }
+
+    pub fn add(&self, owner: &str, env: HashMap<String, String>) {
+        *self.env.lock().unwrap() = env;
+        self.leases.add(owner, MIN_INTERVAL);
+        self.notify(BluetoothEvent::Changed);
+    }
+
+    pub fn remove(&self, owner: &str) {
+        self.leases.remove(owner);
+        self.notify(BluetoothEvent::Changed);
+    }
+
+    pub fn shutdown(&self) {
+        self.pending.cancel_all();
+        if let Some(conn) = self.system.lock().unwrap().as_ref() {
+            bluetooth::unregister_agent(conn);
+            let _ = conn.object_server().remove::<bluetooth::Agent, _>(bluetooth::AGENT_PATH);
+        }
+    }
+
+    pub fn run(&self) {
+        let receiver = self.receiver.lock().unwrap().take().expect("the bluetooth feed runs once");
+        let events = self.events.lock().unwrap().clone();
+        let timeout = bluetooth::prompt_timeout();
+        let mut system: Option<zbus::blocking::Connection> = None;
+        let mut serving = false;
+        let mut reg = BluetoothRegistration::Idle;
+        let mut skipped_logged = false;
+
+        let teardown = |system: &Option<zbus::blocking::Connection>,
+                        serving: &mut bool,
+                        reg: &mut BluetoothRegistration,
+                        pending: &PendingTracker| {
+            if *reg == BluetoothRegistration::Registered
+                && let Some(conn) = system
+            {
+                bluetooth::unregister_agent(conn);
+            }
+            *reg = BluetoothRegistration::Idle;
+            pending.cancel_all();
+            if *serving {
+                if let Some(conn) = system {
+                    let _ = conn.object_server().remove::<bluetooth::Agent, _>(bluetooth::AGENT_PATH);
+                }
+                *serving = false;
+            }
+        };
+
+        loop {
+            if !self.leases.active() {
+                teardown(&system, &mut serving, &mut reg, &self.pending);
+                skipped_logged = false;
+                self.leases.wait_interval();
+                while receiver.try_recv().is_ok() {}
+                continue;
+            }
+
+            let env = self.env.lock().unwrap().clone();
+            if bluetooth::should_skip_desktop(&env) {
+                if !skipped_logged {
+                    let desktop = env.get("XDG_CURRENT_DESKTOP").map(String::as_str).unwrap_or_default();
+                    eprintln!("serpantinum-core: skipping Bluetooth pairing agent on desktop {desktop}");
+                    skipped_logged = true;
+                }
+                teardown(&system, &mut serving, &mut reg, &self.pending);
+                if receiver.recv().is_err() {
+                    return;
+                }
+                continue;
+            }
+            skipped_logged = false;
+
+            if system.is_none() {
+                match zbus::blocking::Connection::system() {
+                    Ok(conn) => {
+                        bluetooth::follow_bluez(&conn, events.clone());
+                        *self.system.lock().unwrap() = Some(conn.clone());
+                        system = Some(conn);
+                    }
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot connect to the system bus for Bluetooth: {error}");
+                        let _ = receiver.recv_timeout(RECONNECT);
+                        continue;
+                    }
+                }
+            }
+
+            let conn = system.as_ref().unwrap();
+            if !serving {
+                let agent = bluetooth::Agent::new(
+                    conn.clone(),
+                    self.env.clone(),
+                    self.pending.clone(),
+                    events.clone(),
+                    timeout,
+                );
+                match conn.object_server().at(bluetooth::AGENT_PATH, agent) {
+                    Ok(_) => serving = true,
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot serve Bluetooth agent: {error}");
+                        let _ = receiver.recv_timeout(RECONNECT);
+                        continue;
+                    }
+                }
+            }
+
+            if reg == BluetoothRegistration::Idle {
+                match bluetooth::register_agent(conn) {
+                    Ok(()) => reg = BluetoothRegistration::Registered,
+                    Err(error) if bluetooth::is_service_unavailable(&error) => {
+                        reg = BluetoothRegistration::WaitingForBlueZ;
+                    }
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot register Bluetooth agent: {error}");
+                        reg = BluetoothRegistration::RetryAfterError;
+                    }
+                }
+            }
+
+            let event = match reg {
+                BluetoothRegistration::RetryAfterError => match receiver.recv_timeout(RECONNECT) {
+                    Ok(event) => Some(event),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        reg = BluetoothRegistration::Idle;
+                        None
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+                _ => match receiver.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => return,
+                },
+            };
+
+            match event {
+                None | Some(BluetoothEvent::Changed) => {}
+                Some(BluetoothEvent::BlueZChanged(true)) => {
+                    self.pending.cancel_all();
+                    reg = BluetoothRegistration::Idle;
+                }
+                Some(BluetoothEvent::BlueZChanged(false) | BluetoothEvent::Released) => {
+                    self.pending.cancel_all();
+                    reg = BluetoothRegistration::WaitingForBlueZ;
+                }
+                Some(BluetoothEvent::SystemLost) => {
+                    self.pending.cancel_all();
+                    serving = false;
+                    reg = BluetoothRegistration::Idle;
+                    *self.system.lock().unwrap() = None;
+                    system = None;
+                    let _ = receiver.recv_timeout(RECONNECT);
+                }
+            }
+        }
+    }
+}
+
+pub struct Bluetooth(pub Arc<BluetoothFeed>);
+
+#[interface(name = "org.serpantinum.Core.Bluetooth")]
+impl Bluetooth {
+    fn subscribe(&self, #[zbus(header)] header: Header<'_>, env: HashMap<String, String>) -> fdo::Result<()> {
+        self.0.add(&owner(&header)?, env);
+        Ok(())
+    }
+
+    fn unsubscribe(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
+        self.0.remove(&owner(&header)?);
+        Ok(())
     }
 }
 
