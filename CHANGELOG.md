@@ -1,3 +1,9 @@
+### 0.11.1
+
+- fix(lyrics): prefer studio recordings over live and remixed takes, and match titles tagged with a year before Remaster
+- perf(lyrics): keep each source's connection open between requests instead of running curl for each, so a search pays for one TLS handshake per source
+- chore: Nix package installs the v0.11.0 release binary
+
 ### 0.11.0
 
 - feat(lyrics): find synced lyrics on NetEase and LRCLIB and read local lyrics files, moved from the shell
