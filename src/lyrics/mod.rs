@@ -2,17 +2,19 @@
 //!
 //! Both sources are searched at once. Word-timed lyrics from either, or line-timed lyrics from
 //! LRCLIB, are the answer as soon as they arrive; NetEase's line-timed lyrics are kept for when
-//! nothing else is found. Requests go through curl, so the binary carries no TLS stack.
+//! nothing else is found. Each source keeps its connection open between its requests, as the shell's
+//! own requests did, so a search pays for one TLS handshake per source.
 
 mod matching;
 mod parse;
 
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use serde_json::Value as Json;
+use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub use matching::Track;
 use matching::{best_lrclib, best_netease, lrclib_queries, num_or_zero, str_or, truthy};
@@ -22,7 +24,7 @@ const NETEASE: &str = "https://music.163.com";
 const NETEASE_HEADERS: &[(&str, &str)] = &[("Referer", "https://music.163.com"), ("User-Agent", "Mozilla/5.0")];
 const LRCLIB: &str = "https://lrclib.net/api";
 const LRCLIB_HEADERS: &[(&str, &str)] = &[("Lrclib-Client", "serpantinum-shell")];
-const REQUEST_SECONDS: &str = "15";
+const REQUEST_SECONDS: u64 = 15;
 
 #[derive(Debug, PartialEq)]
 pub enum Request {
@@ -76,10 +78,11 @@ enum Event {
 
 fn find(track: &Track) -> Vec<Line> {
     let (tx, rx) = mpsc::channel();
-    let (netease_track, netease_tx) = (track.clone(), tx.clone());
-    thread::spawn(move || netease(&netease_track, &netease_tx));
+    let agent = agent();
+    let (netease_track, netease_tx, netease_agent) = (track.clone(), tx.clone(), agent.clone());
+    thread::spawn(move || netease(&netease_agent, &netease_track, &netease_tx));
     let lrclib_track = track.clone();
-    thread::spawn(move || lrclib(&lrclib_track, &tx));
+    thread::spawn(move || lrclib(&agent, &lrclib_track, &tx));
     let (mut netease_done, mut lrclib_done, mut fallback) = (false, false, None);
     for event in rx {
         match event {
@@ -110,28 +113,33 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// HTTPS with Mozilla's roots, proxies from the environment, and connections kept for reuse
+#[expect(deprecated, reason = "ring lacks post-quantum key exchange, which public lyrics do not need")]
+fn agent() -> Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(REQUEST_SECONDS)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 /// The JSON a GET answers with status 200, or None
-fn get(url: &str, headers: &[(&str, &str)]) -> Option<Json> {
-    let mut command = Command::new("curl");
-    command.args(["-sL", "--compressed", "--max-time", REQUEST_SECONDS, "-w", "\n%{http_code}"]);
+fn get(agent: &Agent, url: &str, headers: &[(&str, &str)]) -> Option<Json> {
+    let mut request = agent.get(url);
     for (name, value) in headers {
-        command.arg("-H").arg(format!("{name}: {value}"));
+        request = request.header(*name, *value);
     }
-    command.arg(url).stdin(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of the child, so a search that is
-    // answered by the other source or stopped takes its requests with it
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    let output = command.output().ok()?;
-    let split = output.stdout.iter().rposition(|b| *b == b'\n')?;
-    if &output.stdout[split + 1..] != b"200" {
+    let mut response = request.call().ok()?;
+    if response.status() != 200 {
         return None;
     }
-    serde_json::from_slice(&output.stdout[..split]).ok()
+    serde_json::from_slice(&response.body_mut().read_to_vec().ok()?).ok()
 }
 
 /// A JSON number or string as JavaScript prints it in a URL
@@ -151,7 +159,7 @@ fn netease_songs(response: &Json) -> &[Json] {
     response.get("result").and_then(|r| r.get("songs")).and_then(Json::as_array).map_or(&[], Vec::as_slice)
 }
 
-fn netease(track: &Track, tx: &mpsc::Sender<Event>) {
+fn netease(agent: &Agent, track: &Track, tx: &mpsc::Sender<Event>) {
     let mut query = format!("{} {}", track.artist, track.title).trim().to_string();
     if query.is_empty() {
         query = track.title.clone();
@@ -164,20 +172,20 @@ fn netease(track: &Track, tx: &mpsc::Sender<Event>) {
         ),
     ];
     for url in searches {
-        let Some(response) = get(&url, NETEASE_HEADERS) else { continue };
+        let Some(response) = get(agent, &url, NETEASE_HEADERS) else { continue };
         if let Some(id) =
             best_netease(netease_songs(&response), track).and_then(|s| s.get("id")).filter(|i| truthy(Some(i)))
         {
-            let _ = tx.send(netease_lyric(&id_text(id)));
+            let _ = tx.send(netease_lyric(agent, &id_text(id)));
             return;
         }
     }
     let _ = tx.send(Event::NetEaseDone(None));
 }
 
-fn netease_lyric(id: &str) -> Event {
+fn netease_lyric(agent: &Agent, id: &str) -> Event {
     let url = format!("{NETEASE}/api/song/lyric?id={id}&lv=1&kv=1&tv=-1&yv=1");
-    let Some(response) = get(&url, NETEASE_HEADERS) else { return Event::NetEaseDone(None) };
+    let Some(response) = get(agent, &url, NETEASE_HEADERS) else { return Event::NetEaseDone(None) };
     let lyric = |key: &str| response.get(key).and_then(|v| v.get("lyric")).filter(|v| truthy(Some(v)));
     let word_level = |key: &str| lyric(key).map_or(Ok(None), parse_word_level);
     let word = match word_level("yrc") {
@@ -193,19 +201,19 @@ fn netease_lyric(id: &str) -> Event {
     Event::NetEaseDone(lines)
 }
 
-fn lrclib(track: &Track, tx: &mpsc::Sender<Event>) {
+fn lrclib(agent: &Agent, track: &Track, tx: &mpsc::Sender<Event>) {
     if !track.artist.is_empty() && !track.title.is_empty() {
         let mut url = format!("{LRCLIB}/get?track_name={}&artist_name={}", encode(&track.title), encode(&track.artist));
         if track.duration > 1.0 {
             url += &format!("&duration={}", track.duration.round());
         }
-        if let Some(lines) = get(&url, LRCLIB_HEADERS).and_then(|r| lrclib_lines(&r)) {
+        if let Some(lines) = get(agent, &url, LRCLIB_HEADERS).and_then(|r| lrclib_lines(&r)) {
             let _ = tx.send(Event::Found(lines));
             return;
         }
     }
     for query in lrclib_queries(track) {
-        let Some(list) = get(&format!("{LRCLIB}/search?q={}", encode(&query)), LRCLIB_HEADERS) else { continue };
+        let Some(list) = get(agent, &format!("{LRCLIB}/search?q={}", encode(&query)), LRCLIB_HEADERS) else { continue };
         let Some(best) = best_lrclib(&list, track) else { continue };
         if let Some(lines) = lrclib_lines(best) {
             let _ = tx.send(Event::Found(lines));
@@ -214,7 +222,7 @@ fn lrclib(track: &Track, tx: &mpsc::Sender<Event>) {
         if !truthy(best.get("id")) {
             continue;
         }
-        let record = get(&lrclib_get_url(best, track), LRCLIB_HEADERS);
+        let record = get(agent, &lrclib_get_url(best, track), LRCLIB_HEADERS);
         if let Some(lines) = record.and_then(|r| lrclib_lines(&r)).or_else(|| lrclib_lines(best)) {
             let _ = tx.send(Event::Found(lines));
             return;

@@ -88,7 +88,7 @@ tests check against `notify-send` itself.
 `{time, text, words}`, `words` holding `{time, endTime, text}` when the lyrics are timed word by
 word. Word-timed lyrics from either source, or line-timed lyrics from LRCLIB, are the answer as soon
 as they arrive; NetEase's line-timed lyrics answer when nothing else is found, and an empty array
-when nothing is. Requests go through `curl`. `lyrics file` reads a local LRC, enhanced LRC, YRC or
+when nothing is. `lyrics file` reads a local LRC, enhanced LRC, YRC or
 word-timed JSON file into the same lines.
 
 `watch network` prints NetworkManager's connectivity (`full`, `limited`, `portal`, `none`, or

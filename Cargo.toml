@@ -14,8 +14,10 @@ rayon = "1"
 regex = "1"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 # The pure-Rust backend, so the binary links only glibc and needs no libwayland at run time
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

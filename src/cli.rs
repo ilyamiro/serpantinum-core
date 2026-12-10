@@ -107,7 +107,7 @@ Commands:
                                 its lines with their times, timed word by word when a source has
                                 them, or an empty array. Options: --title, --artist, --album and
                                 --length, the MPRIS length in seconds, milliseconds or
-                                microseconds. Needs curl, no daemon
+                                microseconds. Needs no daemon
   lyrics file PATH              Print the lines of a local LRC, enhanced LRC, YRC or word-timed
                                 JSON lyrics file. Needs no daemon
   notify [OPTIONS] SUMMARY [BODY]
