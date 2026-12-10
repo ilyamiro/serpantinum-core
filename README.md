@@ -75,7 +75,9 @@ the shell's settings is reached.
 `notify` sends a notification to whichever server owns `org.freedesktop.Notifications` on the
 session bus, with `--app`, `--icon` and `--urgency`. Each `--action NAME=LABEL` adds a button. With
 buttons it waits and prints the name of the one clicked, or exits printing nothing when the
-notification closes or the server leaves the bus. It sends what libnotify's `notify-send` sends for
+notification closes or the server leaves the bus. With `--no-wait` it returns as soon as the
+notification is shown and leaves the click to the server, which Serpantinum's notification server
+handles for actions named `open-folder:DIR` (DIR percent-encoded) and `open-settings:TAB`. It sends what libnotify's `notify-send` sends for
 the same options, icon in the `image-path` hint and app name `notify-send` unless given, which the
 tests check against `notify-send` itself.
 

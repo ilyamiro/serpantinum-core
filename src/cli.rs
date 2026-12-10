@@ -107,7 +107,8 @@ Commands:
                                 Show a desktop notification. Options: --app NAME, --icon ICON
                                 (a name or a path), --urgency low|normal|critical, and
                                 --action NAME=LABEL for a button, repeatable. With buttons it waits and prints the name
-                                of the one clicked, or nothing when the notification closes. Text
+                                of the one clicked, or nothing when the notification closes;
+                                --no-wait returns at once and leaves the click to the server. Text
                                 after -- is never read as an option. Needs no daemon
 
 Every command except notify and clipboard text, export and decode prints JSON, one object or array
@@ -313,8 +314,8 @@ fn command(args: &[String]) -> Result<()> {
 }
 
 fn notify_command(args: &[String]) -> Result<()> {
-    let request = notify::parse(args).map_err(usage)?;
-    if let Some(action) = notify::send(&request).map_err(|e| failed(format!("cannot notify: {e}")))? {
+    let (request, wait) = notify::parse(args).map_err(usage)?;
+    if let Some(action) = notify::send(&request, wait).map_err(|e| failed(format!("cannot notify: {e}")))? {
         print(&action);
     }
     Ok(())

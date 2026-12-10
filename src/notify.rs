@@ -77,9 +77,9 @@ impl CancelHandle {
     }
 }
 
-/// `[--app NAME] [--urgency low|normal|critical] [--icon ICON] [--action NAME=LABEL]... [--] SUMMARY
-/// [BODY]`
-pub fn parse(args: &[String]) -> Result<Request, String> {
+/// `[--app NAME] [--urgency low|normal|critical] [--icon ICON] [--action NAME=LABEL]... [--no-wait] [--]
+/// SUMMARY [BODY]`, and whether to wait for a button: --no-wait leaves the click to the server
+pub fn parse(args: &[String]) -> Result<(Request, bool), String> {
     let mut request = Request {
         app: "notify-send".into(),
         urgency: 1,
@@ -88,6 +88,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         summary: String::new(),
         body: String::new(),
     };
+    let mut wait = true;
     let mut text = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -99,6 +100,10 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
             text.push(arg.clone());
             continue;
         };
+        if name == "no-wait" {
+            wait = false;
+            continue;
+        }
         let value = iter.next().ok_or_else(|| format!("--{name} needs a value"))?.clone();
         match name {
             "app" => request.app = value,
@@ -126,7 +131,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         (Some(summary), body, None) => {
             request.summary = summary;
             request.body = body.unwrap_or_default();
-            Ok(request)
+            Ok((request, wait))
         }
         _ => Err("notify takes a summary and an optional body".into()),
     }
@@ -171,9 +176,9 @@ pub fn close(conn: &Connection, id: u32) -> zbus::Result<()> {
     Ok(())
 }
 
-pub fn send(request: &Request) -> zbus::Result<Option<String>> {
+pub fn send(request: &Request, wait: bool) -> zbus::Result<Option<String>> {
     let conn = Connection::session()?;
-    let messages = if !request.actions.is_empty() { Some(subscribe_signals(&conn)?) } else { None };
+    let messages = if wait && !request.actions.is_empty() { Some(subscribe_signals(&conn)?) } else { None };
     let id = notify_id(&conn, request, 0, -1)?;
     let Some(messages) = messages else { return Ok(None) };
     for message in messages {
@@ -295,7 +300,8 @@ mod tests {
             "Saved",
             "In ~/Pictures",
         ]))
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
             request,
             Request {
@@ -311,21 +317,32 @@ mod tests {
 
     #[test]
     fn defaults_to_normal_urgency_and_an_empty_body() {
-        let request = parse(&args(&["Hello"])).unwrap();
+        let (request, wait) = parse(&args(&["Hello"])).unwrap();
+        assert!(wait);
         assert_eq!((request.app.as_str(), request.urgency, request.body.as_str()), ("notify-send", 1, ""));
         assert!(request.actions.is_empty());
     }
 
     #[test]
     fn takes_text_after_a_double_dash_as_is() {
-        let request = parse(&args(&["--app", "A", "--", "--summary", "--body"])).unwrap();
+        let (request, _) = parse(&args(&["--app", "A", "--", "--summary", "--body"])).unwrap();
         assert_eq!((request.summary.as_str(), request.body.as_str()), ("--summary", "--body"));
     }
 
     #[test]
     fn keeps_equals_signs_in_action_labels() {
-        let request = parse(&args(&["--action", "go=a=b", "S"])).unwrap();
+        let (request, _) = parse(&args(&["--action", "go=a=b", "S"])).unwrap();
         assert_eq!(request.actions, vec![("go".into(), "a=b".into())]);
+    }
+
+    #[test]
+    fn no_wait_takes_no_value_and_is_text_after_a_double_dash() {
+        let (request, wait) = parse(&args(&["--no-wait", "--action", "open=Open", "S", "B"])).unwrap();
+        assert!(!wait);
+        assert_eq!((request.summary.as_str(), request.body.as_str()), ("S", "B"));
+        let (request, wait) = parse(&args(&["--", "--no-wait"])).unwrap();
+        assert!(wait);
+        assert_eq!(request.summary, "--no-wait");
     }
 
     #[test]
