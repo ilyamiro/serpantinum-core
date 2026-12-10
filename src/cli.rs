@@ -28,7 +28,7 @@ use crate::dbus::{
     LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH,
     SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
-use crate::{launcher, monitors, notify, presets, screentime, system, wallpaper};
+use crate::{launcher, lyrics, monitors, notify, presets, screentime, system, wallpaper};
 
 pub const USAGE: &str = "\
 Usage: serpantinum-core [COMMAND]
@@ -103,6 +103,13 @@ Commands:
                                 works. Needs no daemon
   clipboard export-db PATH      Write the history to a new cliphist database at PATH, which must
                                 not exist yet. Needs no daemon
+  lyrics find [OPTIONS]         Search NetEase and LRCLIB for the synced lyrics of a track and print
+                                its lines with their times, timed word by word when a source has
+                                them, or an empty array. Options: --title, --artist, --album and
+                                --length, the MPRIS length in seconds, milliseconds or
+                                microseconds. Needs curl, no daemon
+  lyrics file PATH              Print the lines of a local LRC, enhanced LRC, YRC or word-timed
+                                JSON lyrics file. Needs no daemon
   notify [OPTIONS] SUMMARY [BODY]
                                 Show a desktop notification. Options: --app NAME, --icon ICON
                                 (a name or a path), --urgency low|normal|critical, and
@@ -209,6 +216,13 @@ fn command(args: &[String]) -> Result<()> {
         && first == "notify"
     {
         return notify_command(rest);
+    }
+    if let Some((first, rest)) = args.split_first()
+        && first == "lyrics"
+    {
+        let request = lyrics::parse(rest).map_err(usage)?;
+        print(&lyrics::run(&request).map_err(failed)?);
+        return Ok(());
     }
     let (positional, options) = options(args)?;
     if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {

@@ -40,10 +40,12 @@ serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
 serpantinum-core notify --app Shot --action default=Open "Saved" "In ~/Pictures"
+serpantinum-core lyrics find --title "Numb" --artist "Linkin Park" --length 187
+serpantinum-core lyrics file ~/Music/song.lrc
 serpantinum-core quit
 ```
 
-`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `wallpaper` and `presets` starts
+`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `lyrics`, `wallpaper` and `presets` starts
 the daemon when it is not running, and `watch` starts it again if it goes away.
 
 Feeds cost nothing while nobody watches them: the daemon samples only while a client holds a lease,
@@ -80,6 +82,14 @@ notification is shown and leaves the click to the server, which Serpantinum's no
 handles for actions named `open-folder:DIR` (DIR percent-encoded) and `open-settings:TAB`. It sends what libnotify's `notify-send` sends for
 the same options, icon in the `image-path` hint and app name `notify-send` unless given, which the
 tests check against `notify-send` itself.
+
+`lyrics find` searches NetEase and LRCLIB at once for the playing track's synced lyrics, from its
+`--title`, `--artist`, `--album` and MPRIS `--length`, and prints the lines as a JSON array of
+`{time, text, words}`, `words` holding `{time, endTime, text}` when the lyrics are timed word by
+word. Word-timed lyrics from either source, or line-timed lyrics from LRCLIB, are the answer as soon
+as they arrive; NetEase's line-timed lyrics answer when nothing else is found, and an empty array
+when nothing is. Requests go through `curl`. `lyrics file` reads a local LRC, enhanced LRC, YRC or
+word-timed JSON file into the same lines.
 
 `watch network` prints NetworkManager's connectivity (`full`, `limited`, `portal`, `none`, or
 `unknown` without NetworkManager) and, for every interface, its first IPv4 address and, when it is
