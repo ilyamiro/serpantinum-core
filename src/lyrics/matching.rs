@@ -9,6 +9,7 @@ use serde_json::Value as Json;
 use super::parse::js_trim;
 
 const MIN_ACCEPT_SCORE: f64 = 55.0;
+const OTHER_VERSION_PENALTY: f64 = 30.0;
 
 /// What is playing, as searched for
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -42,11 +43,13 @@ fn re(pattern: &str) -> Regex {
 static EXTENSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:mp3|flac|wav|m4a|ogg|aac|wma|opus)$"));
 static RELEASE_TAG: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)\s*[\(\[\{](?:feat\.?|ft\.?|with|official|video|audio|lyrics?|remaster(?:ed)?|deluxe|version|live|radio\s*edit|explicit|clean|bonus|mono|stereo)[^)\]\}]*[)\]\}]",
+        r"(?i)\s*[\(\[\{](?:feat\.?|ft\.?|with|official|video|audio|lyrics?|(?:[0-9]{4}\s+)?remaster(?:ed)?|deluxe|version|live|radio\s*edit|explicit|clean|bonus|mono|stereo)[^)\]\}]*[)\]\}]",
     )
 });
 static VIDEO_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\s*[-–—|/]\s*(?:official(?:\s+music)?\s+video|lyrics?\s+video|audio|visualizer|mv)\s*$"));
+static REMASTER_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\s+[-–—]\s+(?:[0-9]{4}\s+)?remaster(?:ed)?(?:\s+[0-9]{4})?(?:\s+version)?\s*$"));
 static TRAILING_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| re(r"\s*[-–—|/]\s*$"));
 static BAND_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:группа|виа|the\s+band)\s+"));
 static MANY_SPACES: LazyLock<Regex> = LazyLock::new(|| re(r"\s{2,}"));
@@ -62,6 +65,7 @@ pub fn clean(s: &str) -> String {
         .collect();
     let s = RELEASE_TAG.replace_all(&s, "");
     let s = VIDEO_SUFFIX.replace_all(&s, "");
+    let s = REMASTER_SUFFIX.replace_all(&s, "");
     let s = TRAILING_SEPARATOR.replace_all(&s, "");
     let s = BAND_PREFIX.replace_all(&s, "");
     let s = MANY_SPACES.replace_all(&s, " ");
@@ -99,6 +103,21 @@ pub fn duration_from_mpris(length: f64) -> f64 {
     } else {
         length
     }
+}
+
+static OTHER_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:live|en vivo|ao vivo|en directo|unplugged|acoustic|ac[uú]stic[oa]|remix(?:ed)?|mix|sped up|speed up|slowed|nightcore|karaoke|instrumental|off vocal)\b|现场|ライブ|カラオケ",
+    )
+});
+
+/// A live, remixed or other take of the song that what is playing does not name: its lyrics are
+/// timed for another recording, so the studio one is preferred
+fn other_version(title: &str, album: &str, track: &Track) -> bool {
+    let playing = format!("{} {}", track.raw_title, track.album).to_lowercase();
+    OTHER_VERSION
+        .find_iter(&format!("{title} {album}"))
+        .any(|m| !OTHER_VERSION.find_iter(&playing).any(|p| p.as_str() == m.as_str().to_lowercase()))
 }
 
 fn score_direct(title: &str, artist: &str, want_title: &str, want_artist: &str) -> f64 {
@@ -217,6 +236,9 @@ fn score_lrclib(item: &Json, track: &Track) -> f64 {
     if truthy(item.get("hasWordSync")) {
         score += 8.0;
     }
+    if other_version(str_or(item, &["trackName", "name"]), str_or(item, &["albumName"]), track) {
+        score -= OTHER_VERSION_PENALTY;
+    }
     score
 }
 
@@ -252,6 +274,10 @@ pub fn best_netease<'a>(songs: &'a [Json], track: &Track) -> Option<&'a Json> {
         }
         let ms = if truthy(song.get("dt")) { song.get("dt") } else { song.get("duration") };
         score += score_duration(num_or_zero(ms) / 1000.0, track.duration);
+        let album = song.get("al").or_else(|| song.get("album")).map_or("", |a| str_or(a, &["name"]));
+        if other_version(str_or(song, &["name"]), album, track) {
+            score -= OTHER_VERSION_PENALTY;
+        }
         if score > best_score {
             best_score = score;
             best = Some(song);
@@ -302,6 +328,10 @@ mod tests {
         assert_eq!(clean("Группа Кино"), "Кино");
         assert_eq!(clean("It\u{2019}s  here -"), "It's here");
         assert_eq!(clean("Song (Acoustic)"), "Song (Acoustic)");
+        assert_eq!(clean("Song (2013 Remaster)"), "Song");
+        assert_eq!(clean("Song - 2011 Remaster"), "Song");
+        assert_eq!(clean("Song - Remastered 2009"), "Song");
+        assert_eq!(clean("Band - Song"), "Band - Song");
     }
 
     #[test]
@@ -357,6 +387,38 @@ mod tests {
             json!({"id": 2, "name": "Song", "artists": [{"name": "Band"}], "duration": 201000}),
         ];
         assert_eq!(best_netease(&songs, &t).unwrap()["id"], json!(2));
+    }
+
+    #[test]
+    fn studio_takes_win_over_live_and_remixed_ones_unless_those_play() {
+        let studio = track("Song", "Band", 0.0);
+        assert!(other_version("Song (Live)", "", &studio));
+        assert!(other_version("Song", "Live at Wembley", &studio));
+        assert!(other_version("Song - Club Remix", "", &studio));
+        assert!(other_version("Song (现场)", "", &studio));
+        assert!(!other_version("Song", "Debut", &studio));
+        assert!(!other_version("Alive", "", &studio));
+        assert!(!other_version("Song (Live)", "", &track("Song (Live)", "Band", 0.0)));
+        assert!(!other_version("Song", "Live Through This", &Track::new("Song", "Band", "Live Through This", 0.0)));
+        assert!(other_version("Song (Remix)", "", &track("Song (Live)", "Band", 0.0)));
+
+        let list = json!([
+            {"trackName": "Song (Live)", "artistName": "Band", "syncedLyrics": "[00:01.00]a"},
+            {"trackName": "Song", "artistName": "Band", "syncedLyrics": "[00:01.00]b"},
+        ]);
+        assert_eq!(best_lrclib(&list, &studio).unwrap()["trackName"], json!("Song"));
+        let only_live = json!([{"trackName": "Song (Live)", "artistName": "Band", "syncedLyrics": "[00:01.00]a"}]);
+        assert!(best_lrclib(&only_live, &studio).is_some());
+        let songs = [
+            json!({"id": 1, "name": "Song", "ar": [{"name": "Band"}], "al": {"name": "Live in Tokyo"}}),
+            json!({"id": 2, "name": "Song", "artists": [{"name": "Band"}], "album": {"name": "Song"}}),
+        ];
+        assert_eq!(best_netease(&songs, &studio).unwrap()["id"], json!(2));
+        let songs = [
+            json!({"id": 1, "name": "Song (2013 Remaster)", "ar": [{"name": "Band"}], "al": {"name": "Studio Albums"}}),
+            json!({"id": 2, "name": "Song (Live on TV, 1994)", "ar": [{"name": "Band"}], "al": {"name": "Hell"}}),
+        ];
+        assert_eq!(best_netease(&songs, &studio).unwrap()["id"], json!(1));
     }
 
     #[test]
