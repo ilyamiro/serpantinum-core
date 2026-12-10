@@ -72,6 +72,10 @@ Commands:
   launcher log NAME             Count a launch of NAME
   launcher files QUERY          Print files matching QUERY, or completing it when it is a path
   monitors                      Print the outputs in use with their size and refresh rate
+  lyrics find --title T [--artist A] [--album B] [--duration S]
+                                Print the lyrics that fit the track best, from LRCLIB and NetEase,
+                                with how lines in another script read and a few others that differ
+  lyrics file PATH              Print the lyrics of an LRC or word-timed file the same way
   system can-hibernate          Print yes or no
   system fingerprint [PAM_DIR]  Exit with 0 when fingerprint unlock is set up, else 1
   wallpaper index DIR CACHE_DIR [RUN_DIR]
@@ -208,6 +212,12 @@ fn command(args: &[String]) -> Result<()> {
         && first == "notify"
     {
         return notify_command(rest);
+    }
+    if let Some((first, rest)) = args.split_first()
+        && first == "lyrics"
+    {
+        print(&crate::lyrics::command(rest).map_err(usage)?);
+        return Ok(());
     }
     let (positional, options) = options(args)?;
     if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {

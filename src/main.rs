@@ -9,6 +9,7 @@ mod idle;
 mod launcher;
 mod leases;
 mod locks;
+mod lyrics;
 mod monitors;
 mod network;
 mod notify;

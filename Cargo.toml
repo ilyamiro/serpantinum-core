@@ -10,7 +10,9 @@ repository = "https://github.com/ilyamiro/serpantinum-core"
 blocking = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "0.2"
+pinyin = { version = "0.10", default-features = false, features = ["plain", "with_tone"] }
 rayon = "1"
+regex = "1.13.2"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
