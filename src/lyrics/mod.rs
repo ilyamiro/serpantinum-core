@@ -7,6 +7,7 @@
 mod matching;
 mod parse;
 mod romanize;
+mod segment;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
