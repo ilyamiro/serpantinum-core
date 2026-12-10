@@ -1,3 +1,11 @@
+### 0.11.0
+
+- feat(lyrics): find synced lyrics on NetEase and LRCLIB and read local lyrics files, moved from the shell
+- feat(notify): add --no-wait to show a notification with buttons and leave the click to the server
+- ci: redeploy serpantinum.dev when the changelog changes
+- docs: add changelog for all released versions
+- chore: Nix package installs the v0.10.0 release binary
+
 ### 0.10.0
 
 - feat(bluetooth): add BlueZ pairing agent with desktop notifications
