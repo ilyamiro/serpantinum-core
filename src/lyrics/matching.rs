@@ -67,11 +67,12 @@ pub struct Info {
 }
 
 static FEAT_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\s*[(\[{](?:feat\.?|ft\.?|with|official|video|audio|lyrics?|remaster(?:ed)?|deluxe|version|live|radio\s*edit|explicit|clean|bonus|mono|stereo)[^)\]}]*[)\]}]")
+    re(
+        r"(?i)\s*[(\[{](?:feat\.?|ft\.?|with|official|video|audio|lyrics?|remaster(?:ed)?|deluxe|version|live|radio\s*edit|explicit|clean|bonus|mono|stereo)[^)\]}]*[)\]}]",
+    )
 });
-static VIDEO_TAIL: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\s*[-–—|/]\s*(?:official(?:\s+music)?\s+video|lyrics?\s+video|audio|visualizer|mv)\s*$")
-});
+static VIDEO_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\s*[-–—|/]\s*(?:official(?:\s+music)?\s+video|lyrics?\s+video|audio|visualizer|mv)\s*$"));
 static DANGLING_SEP: LazyLock<Regex> = LazyLock::new(|| re(r"\s*[-–—|/]\s*$"));
 static BAND_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:группа|виа|the\s+band)\s+"));
 static FILE_EXT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:mp3|flac|wav|m4a|ogg|aac|wma|opus)$"));
@@ -90,12 +91,16 @@ pub fn clean_string(s: &str) -> String {
 
 // Video-site titles: "Song「曲名」歌ってみた【Singer】", "A - Song (X OST) [Sub Español] FMV"
 static JUNK_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\s*[(\[（][^)\]）]*?(?:\b(?:ost|sub|subs|subtitulad[oa]|traduc[a-zñóí]*|lyrics?|letra|romaji|english|eng|cover|official|oficial|m/?v|fmv|pv|video|audio|hd|4k|1080p)\b|espa[ñn]ol|歌ってみた)[^)\]）]*[)\]）]")
+    re(
+        r"(?i)\s*[(\[（][^)\]）]*?(?:\b(?:ost|sub|subs|subtitulad[oa]|traduc[a-zñóí]*|lyrics?|letra|romaji|english|eng|cover|official|oficial|m/?v|fmv|pv|video|audio|hd|4k|1080p)\b|espa[ñn]ol|歌ってみた)[^)\]）]*[)\]）]",
+    )
 });
 // Tail junk, whole words only. Words that can end a real title ("Carta sin letra") are only
 // dropped after a separator ("Song - Lyrics")
 static JUNK_TAIL: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:\s*(?:[-–—|/]\s*)?\b(?:fmv|m/?v|pv)\b|\s*[-–—|/]\s*\b(?:lyrics?(?:\s+video)?|letra|sub\s+español)\b|\s*歌ってみた)\s*$")
+    re(
+        r"(?i)(?:\s*(?:[-–—|/]\s*)?\b(?:fmv|m/?v|pv)\b|\s*[-–—|/]\s*\b(?:lyrics?(?:\s+video)?|letra|sub\s+español)\b|\s+lyrics|\s*歌ってみた)\s*$",
+    )
 });
 static LENTICULAR: LazyLock<Regex> = LazyLock::new(|| re(r"【[^】]*】|\[[^\]]*\]"));
 
@@ -113,7 +118,8 @@ pub fn clean_video_title(s: &str) -> String {
 }
 
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| re(r"[「『]([^」』]+)[」』]"));
-static DASH_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*[-–—]\s*"));
+static DASH_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*[-–—]\s*|\s+[|｜]\s+"));
+static ANY_GROUP: LazyLock<Regex> = LazyLock::new(|| re(r"\s*[(（][^)）]*[)）]"));
 
 fn push_unique(out: &mut Vec<String>, t: &str) {
     let t = clean_string(t);
@@ -136,7 +142,13 @@ pub fn title_variants(raw: &str) -> Vec<String> {
         push_unique(&mut out, &b);
         push_unique(&mut out, &a);
     }
-    out
+    // "Song (Welcome to My World)": a subtitle no source writes, tried right after
+    let mut all = Vec::new();
+    for t in out {
+        push_unique(&mut all, &t);
+        push_unique(&mut all, &ANY_GROUP.replace_all(&t, " "));
+    }
+    all
 }
 
 /// "Artist - Song" as its two halves
@@ -179,7 +191,9 @@ pub fn normalize(s: &str) -> String {
     let s = strip_accents(&clean_string(s)).to_lowercase();
     let s: String = s
         .chars()
-        .map(|c| if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c })
+        .map(
+            |c| if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c },
+        )
         .filter(|c| !"\u{FEFF}‘’‚‛′‵“”\"'!¡?¿.,;:~～・…".contains(*c))
         .collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -238,7 +252,9 @@ pub fn score_duration(candidate: f64, target: f64) -> i32 {
 // Words that mark a different recording of the same song (live, acoustic, remix…): its lyrics
 // are timed for another audio
 static OTHER_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(オルゴール|カラオケ|\(inst\.?\)|\binst\.?$)|\b(en vivo|ao vivo|live|directo|concierto|concert|ac[uú]stic[oa]?|acoustic|unplugged|remix|mix|sped up|speed up|slowed|reverb|nightcore|karaoke|instrumental|off vocal|tv size|tv ver|piano|music box|cover|versi[oó]n|version|edit|demo|ensayo|session)\b")
+    re(
+        r"(?i)(オルゴール|カラオケ|\(inst\.?\)|\binst\.?$)|\b(en vivo|ao vivo|live|directo|concierto|concert|ac[uú]stic[oa]?|acoustic|unplugged|remix|mix|sped up|speed up|slowed|reverb|nightcore|karaoke|instrumental|off vocal|tv size|tv ver|piano|music box|cover|versi[oó]n|version|edit|demo|ensayo|session)\b",
+    )
 });
 
 /// A live, remix… take when that is not what is playing. Checked against the raw title and the
@@ -259,7 +275,9 @@ pub fn is_other_version(title: &str, album: &str, track: &Track) -> bool {
 
 // Credit lines some sources put at 0:00 ("作词 : …", "Composer: …"): not sung
 static CREDIT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^\s*(作词|作詞|作曲|编曲|編曲|词|曲|制作人|製作人|监制|混音|母带|和声|吉他|贝斯|鼓|弦乐|录音|出品|发行|OP|SP|lyrics?|lyricist|composer|arranger|producer|written by|music by|vocals?)\s*[:：]")
+    re(
+        r"(?i)^\s*(作词|作詞|作曲|编曲|編曲|词|曲|制作人|製作人|监制|混音|母带|和声|吉他|贝斯|鼓|弦乐|录音|出品|发行|OP|SP|lyrics?|lyricist|composer|arranger|producer|written by|music by|vocals?)\s*[:：]",
+    )
 });
 
 pub fn is_credit_line(text: &str) -> bool {
@@ -295,7 +313,13 @@ fn score_title_only(info: &Info, track: &Track) -> i32 {
         return -100;
     }
     let t = normalize(&info.title);
-    if !t.is_empty() && title_variants(raw).iter().any(|v| normalize(v) == t) { 30 } else { -100 }
+    // one half of "Robin | Sway to My Beat" alone is no title: the other half names the song or
+    // the artist, and score_title_artist reads that pair
+    let halves: Vec<String> = split_compound(&clean_video_title(raw))
+        .map(|(a, b)| [a, b].iter().flat_map(|h| [normalize(h), normalize(&ANY_GROUP.replace_all(h, " "))]).collect())
+        .unwrap_or_default();
+    let fits = title_variants(raw).iter().map(|v| normalize(v)).any(|v| v == t && !halves.contains(&v));
+    if !t.is_empty() && fits { 30 } else { -100 }
 }
 
 fn score_aliases(info: &Info, track: &Track, aliases: &[Alias]) -> i32 {
@@ -366,10 +390,8 @@ pub fn score_candidate(info: &Info, track: &Track, aliases: &[Alias]) -> i32 {
 /// only counts as a bonus when it agrees with it. Ties go to the upload nearest the centre of
 /// that consensus.
 pub fn rank(infos: &[Info], track: &Track, aliases: &[Alias]) -> Vec<(usize, i32)> {
-    let starts: Vec<Option<f64>> = infos
-        .iter()
-        .map(|i| if is_other_version(&i.title, &i.album, track) { None } else { i.first })
-        .collect();
+    let starts: Vec<Option<f64>> =
+        infos.iter().map(|i| if is_other_version(&i.title, &i.album, track) { None } else { i.first }).collect();
     let mut ranked = Vec::new();
     for (i, info) in infos.iter().enumerate() {
         let mut score = score_candidate(info, track, aliases);
@@ -412,7 +434,9 @@ pub fn pick_plain(infos: &[Info], track: &Track, aliases: &[Alias]) -> Option<us
         for al in aliases.iter().filter(|a| !a.artist.is_empty()) {
             sc = sc.max(score_direct(&it.title, &it.artist, &al.title, &al.artist));
         }
-        if sc < 0 && artist_named(&it.artist, track) && title_variants(raw).iter().any(|v| normalize(v) == normalize(&it.title))
+        if sc < 0
+            && artist_named(&it.artist, track)
+            && title_variants(raw).iter().any(|v| normalize(v) == normalize(&it.title))
         {
             sc = 60;
         }
@@ -471,7 +495,9 @@ fn unique(list: Vec<String>) -> Vec<String> {
 pub fn title_aliases(raw: &str) -> Vec<Alias> {
     static BY: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bby\s+([^\[(（【|]+?)\s*(?:[\[(（【|].*)?$"));
     static SONG_BY: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)^([^|\[(（【]+?)\s+by\s+([^|\[(（【]+?)(?:\s+(?:con|with|w/|letra|lyrics?|en\s+hd|hd|official|oficial)\b.*)?$")
+        re(
+            r"(?i)^([^|\[(（【]+?)\s+by\s+([^|\[(（【]+?)(?:\s+(?:con|with|w/|letra|lyrics?|en\s+hd|hd|official|oficial)\b.*)?$",
+        )
     });
     static PIPES: LazyLock<Regex> = LazyLock::new(|| re(r"\s+\|\s+"));
     static KPOP: LazyLock<Regex> = LazyLock::new(|| re(r#"^([^'‘’"“”]+?)\s*['‘’"“]([^'‘’"“”]{2,})['’"”]"#));
@@ -590,8 +616,7 @@ fn sound_variants(track: &Track) -> Vec<String> {
     let raw = if track.raw_title.is_empty() { &track.title } else { &track.raw_title };
     let mut out = title_variants(raw);
     out.extend(PAREN.captures_iter(&track.raw_title).map(|m| m[1].to_owned()));
-    let halves: Vec<String> =
-        out.iter().filter_map(|v| split_compound(v)).flat_map(|(a, b)| [a, b]).collect();
+    let halves: Vec<String> = out.iter().filter_map(|v| split_compound(v)).flat_map(|(a, b)| [a, b]).collect();
     out.extend(halves);
     out
 }
@@ -613,10 +638,11 @@ pub fn native_alias(name: &str, artist: &str, track: &Track) -> Option<Alias> {
     if !has_non_latin(&name) {
         return None;
     }
-    sound_variants(track)
-        .iter()
-        .any(|v| same_sound(&name, v, 5))
-        .then(|| Alias { title: name.clone(), artist: artist.to_owned(), cover: false })
+    sound_variants(track).iter().any(|v| same_sound(&name, v, 5)).then(|| Alias {
+        title: name.clone(),
+        artist: artist.to_owned(),
+        cover: false,
+    })
 }
 
 // ---- Anime openings and endings ---------------------------------------------------------------
@@ -634,11 +660,15 @@ pub struct AnimeHint {
 /// Slayer: Kimetsu no Yaiba OP)": the anime, OP/ED and its number
 pub fn anime_hint(raw: &str) -> Option<AnimeHint> {
     static MARK: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)^(.*?)\s*[-–—|:;,/]?\s*(?:\b|/)(op|opening|ed|ending)\s*\.?\s*(\d{1,2})?(?:$|[\s.;:,\-–—|/『「(\[)\]）]|full|part)")
+        re(
+            r"(?i)^(.*?)\s*[-–—|:;,/]?\s*(?:\b|/)(op|opening|ed|ending)\s*\.?\s*(\d{1,2})?(?:$|[\s.;:,\-–—|/『「(\[)\]）]|full|part)",
+        )
     });
     static NAME_AFTER: LazyLock<Regex> = LazyLock::new(|| re(r"^\s+[A-Z][a-z]+"));
     static NOT_A_NAME: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)^\s+(full|part|ver|version|sub|subs|lyrics?|letra|rom|romaji|tv|ending|opening|theme|song|movie|season)\b")
+        re(
+            r"(?i)^\s+(full|part|ver|version|sub|subs|lyrics?|letra|rom|romaji|tv|ending|opening|theme|song|movie|season)\b",
+        )
     });
     static PIECES: LazyLock<Regex> = LazyLock::new(|| re(r"[|(（]"));
     static VERSION_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(full|ver\.?|version|tv size)\b"));
@@ -724,6 +754,13 @@ mod tests {
             synced: first.is_some(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pipes_split_titles_and_subtitles_are_also_tried_without() {
+        let v = title_variants("Robin (Chevy) | Sway to My Beat in Cosmos (Welcome to My World) Lyrics");
+        assert!(v.contains(&"Sway to My Beat in Cosmos".to_owned()), "{v:?}");
+        assert_eq!(clean_video_title("Carta sin letra"), "Carta sin letra");
     }
 
     #[test]

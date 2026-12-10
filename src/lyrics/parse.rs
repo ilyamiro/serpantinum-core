@@ -92,11 +92,7 @@ pub fn lrc(text: &str) -> Vec<Line> {
 
 /// Untimed lyrics: every line at time 0 (the view scrolls them with the track)
 pub fn plain(text: &str) -> Vec<Line> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| Line::new(0.0, l.to_owned(), Vec::new()))
-        .collect()
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| Line::new(0.0, l.to_owned(), Vec::new())).collect()
 }
 
 fn strip_word_stamps(text: &str) -> String {

@@ -33,7 +33,9 @@ const ALTERNATIVES: usize = 5;
 const NETEASE: &str = "https://music.163.com";
 const LRCLIB: &str = "https://lrclib.net/api";
 const ANIMETHEMES: &str = "https://api.animethemes.moe";
-const USER_AGENT: &str = concat!("serpantinum-core/", env!("CARGO_PKG_VERSION"), " (https://github.com/ilyamiro/serpantinum-core)");
+const ANILIST: &str = "https://graphql.anilist.co";
+const USER_AGENT: &str =
+    concat!("serpantinum-core/", env!("CARGO_PKG_VERSION"), " (https://github.com/ilyamiro/serpantinum-core)");
 
 /// `lyrics find --title T [--artist A] [--album B] [--duration SECONDS]` or `lyrics file PATH`
 pub fn command(args: &[String]) -> Result<String, String> {
@@ -115,9 +117,17 @@ enum Job {
     LrclibGet,
     LrclibSearch(String),
     /// A NetEase search; `theme`: looking for an anime's theme song under its Japanese name
-    NetEaseSearch { query: String, theme: bool },
-    NetEaseLyric { id: u64, info: Info },
+    NetEaseSearch {
+        query: String,
+        theme: bool,
+    },
+    NetEaseLyric {
+        id: u64,
+        info: Info,
+    },
     Anime(usize),
+    /// AniList: the anime's Japanese name, when AnimeThemes is down or does not know it
+    AniList(usize),
 }
 
 impl Job {
@@ -155,7 +165,11 @@ struct Search {
 impl Search {
     fn push(&self, st: &mut State, job: Job, first: bool) {
         st.pending += 1;
-        if first { st.queue.push_front(job) } else { st.queue.push_back(job) }
+        if first {
+            st.queue.push_front(job)
+        } else {
+            st.queue.push_back(job)
+        }
         self.wake.notify_one();
     }
 
@@ -174,7 +188,13 @@ impl Search {
         }
         if !alias.artist.is_empty() {
             let first_artist = alias.artist.split(',').next().unwrap_or("").trim().to_owned();
-            self.search_lrclib(st, &format!("{} {first_artist}", alias.title), true);
+            let query = format!("{} {first_artist}", alias.title);
+            self.search_lrclib(st, &query, true);
+            // NetEase too, for its romaji: "Gift Masayoshi Ooishi" finds ギフト by オーイシマサヨシ
+            let asked = st.seen.iter().filter(|k| k.starts_with("na:")).count();
+            if asked < 2 && st.seen.insert(format!("na:{query}")) {
+                self.push(st, Job::NetEaseSearch { query, theme: false }, true);
+            }
         }
         self.search_lrclib(st, &alias.title.clone(), true);
         st.aliases.push(alias);
@@ -218,6 +238,7 @@ fn find(track: &Track) -> Json {
         // anime's Japanese name
         if st.anime.is_some() {
             search.push(&mut st, Job::Anime(0), true);
+            search.push(&mut st, Job::AniList(0), true);
         }
     }
     let workers: Vec<_> = (0..WORKERS)
@@ -302,17 +323,28 @@ fn encode(s: &str) -> String {
 /// own would double the binary. Busy answers (429, 5xx) are retried with a growing pause; a failed
 /// connection is not, so an offline search ends at once.
 fn get_json(search: &Search, url: &str, headers: &[(&str, &str)]) -> Option<Json> {
+    request_json(search, url, headers, None)
+}
+
+/// `get_json`, or a POST of `body` when there is one
+fn request_json(search: &Search, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Option<Json> {
     for attempt in 0..=RETRIES {
         let left = search.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return None;
         }
         let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-sL", "--compressed", "--max-time"])
-            .arg(left.as_secs().clamp(1, 8).to_string())
-            .args(["-A", USER_AGENT, "-w", "\n%{http_code}"]);
+        cmd.args(["-sL", "--compressed", "--max-time"]).arg(left.as_secs().clamp(1, 8).to_string()).args([
+            "-A",
+            USER_AGENT,
+            "-w",
+            "\n%{http_code}",
+        ]);
         for (k, v) in headers {
             cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        if let Some(body) = body {
+            cmd.args(["-H", "Content-Type: application/json", "--data-binary"]).arg(body);
         }
         let out = cmd.arg(url).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -363,6 +395,14 @@ fn run(search: &Search, job: &Job) -> Option<Json> {
             // AnimeThemes answers 403 without a User-Agent; curl sends ours
             get_json(search, &url, &[("Accept", "application/json")])
         }
+        Job::AniList(idx) => {
+            let name = search.state.lock().ok()?.anime.as_ref()?.names.get(*idx)?.clone();
+            let body = serde_json::json!({
+                "query": "query($s:String){Page(perPage:5){media(search:$s,type:ANIME){title{romaji english native} synonyms}}}",
+                "variables": { "s": name },
+            });
+            request_json(search, ANILIST, &[("Accept", "application/json")], Some(&body.to_string()))
+        }
     }
 }
 
@@ -389,7 +429,7 @@ fn handle(search: &Search, st: &mut State, job: Job, data: Json) {
         Job::NetEaseSearch { theme, .. } => {
             let songs = data.pointer("/result/songs").and_then(Json::as_array).cloned().unwrap_or_default();
             if theme {
-                for (id, info, alias) in theme_songs(st, &songs) {
+                for (id, info, alias) in theme_songs(st, &songs, &search.track) {
                     search.add_alias(st, alias);
                     if st.seen.insert(format!("n:{id}")) {
                         search.push(st, Job::NetEaseLyric { id, info }, false);
@@ -444,13 +484,61 @@ fn handle(search: &Search, st: &mut State, job: Job, data: Json) {
             }
             for song in &plan.songs {
                 search.add_alias(st, song.clone());
+                if !st.plan.songs.iter().any(|p| p.title == song.title) {
+                    st.plan.songs.push(song.clone());
+                }
             }
-            for name in &plan.jp_names {
-                search.push(st, Job::NetEaseSearch { query: format!("{name} {}", hint.kind), theme: true }, true);
+            add_jp_names(search, st, &hint, plan.jp_names);
+        }
+        Job::AniList(idx) => {
+            let Some(hint) = st.anime.clone() else { return };
+            let names = anilist_names(&data, &hint, idx);
+            if names.is_empty() {
+                if idx + 1 < hint.names.len() {
+                    search.push(st, Job::AniList(idx + 1), true);
+                }
+                return;
             }
-            st.plan = plan;
+            add_jp_names(search, st, &hint, names);
         }
     }
+}
+
+/// The anime's Japanese names, from either AnimeThemes or AniList: NetEase files theme songs
+/// under them ("TVアニメ「…」OPテーマ")
+fn add_jp_names(search: &Search, st: &mut State, hint: &AnimeHint, names: Vec<String>) {
+    for name in names {
+        if st.plan.jp_names.contains(&name) || st.plan.jp_names.len() >= 3 {
+            continue;
+        }
+        search.push(st, Job::NetEaseSearch { query: format!("{name} {}", hint.kind), theme: true }, true);
+        st.plan.jp_names.push(name);
+    }
+}
+
+/// From AniList's answer: the native names of the anime the title names
+fn anilist_names(data: &Json, hint: &AnimeHint, idx: usize) -> Vec<String> {
+    let want = hint.names.get(idx).map(String::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    for media in data.pointer("/data/Page/media").and_then(Json::as_array).into_iter().flatten() {
+        let title = media.get("title");
+        let mut names: Vec<&str> = ["romaji", "english", "native"]
+            .iter()
+            .filter_map(|k| title.and_then(|t| t.get(*k)).and_then(Json::as_str))
+            .collect();
+        names.extend(media.get("synonyms").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str));
+        if !names.iter().any(|n| matching::anime_name_fits(n, want)) {
+            continue;
+        }
+        let native = title.and_then(|t| t.get("native")).and_then(Json::as_str).unwrap_or("").trim();
+        if matching::has_non_latin(native) && !out.iter().any(|n: &String| n == native) {
+            out.push(native.to_owned());
+        }
+        if out.len() == 2 {
+            break;
+        }
+    }
+    out
 }
 
 fn add_lrclib(st: &mut State, item: &Json) {
@@ -477,7 +565,8 @@ fn add_lrclib(st: &mut State, item: &Json) {
         }
         return;
     }
-    let word = if parse::file_is_timed(file) { parse::word_level(file) } else { None }.or_else(|| parse::word_level(synced));
+    let word =
+        if parse::file_is_timed(file) { parse::word_level(file) } else { None }.or_else(|| parse::word_level(synced));
     let (lines, word_sync) = match word {
         Some(l) => (l, true),
         None => (parse::lrc(synced), false),
@@ -527,7 +616,8 @@ fn anime_plan(data: &Json, hint: &AnimeHint, idx: usize) -> AnimePlan {
             let seq = theme.get("sequence").and_then(Json::as_u64).unwrap_or(0) as u32;
             let Some(song) = theme.get("song") else { continue };
             let title = str_of(song, "title");
-            if str_of(theme, "type") != hint.kind || title.is_empty() || (hint.seq != 0 && seq != 0 && seq != hint.seq) {
+            if str_of(theme, "type") != hint.kind || title.is_empty() || (hint.seq != 0 && seq != 0 && seq != hint.seq)
+            {
                 continue;
             }
             let artist = song
@@ -549,21 +639,28 @@ fn anime_plan(data: &Json, hint: &AnimeHint, idx: usize) -> AnimePlan {
 }
 
 /// NetEase songs filed as that anime's theme: under its Japanese name, or named like the song
-fn theme_songs(st: &State, songs: &[Json]) -> Vec<(u64, Info, Alias)> {
+/// NetEase often files the theme under the anime's Chinese name only ("TV动画《…》片头曲"): then
+/// one of the first answers to the Japanese-name search, marked as the theme and as long as
+/// what is playing, is taken too
+fn theme_songs(st: &State, songs: &[Json], track: &Track) -> Vec<(u64, Info, Alias)> {
     let Some(hint) = &st.anime else { return Vec::new() };
     let cores: Vec<String> =
         st.plan.jp_names.iter().map(|n| matching::anime_core(n)).filter(|c| c.chars().count() >= 3).collect();
     let mut out = Vec::new();
-    for s in songs {
+    for (rank, s) in songs.iter().enumerate() {
         let name = str_of(s, "name");
         let mut meta = vec![name.to_owned(), s.pointer("/al/name").and_then(Json::as_str).unwrap_or("").to_owned()];
         for k in ["alia", "tns"] {
-            meta.extend(s.get(k).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).map(str::to_owned));
+            meta.extend(
+                s.get(k).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).map(str::to_owned),
+            );
         }
         let meta = meta.join(" ");
         let flat: String = matching::normalize(&meta).chars().filter(|c| !" 「」『』….・".contains(*c)).collect();
         let named = st.plan.songs.iter().any(|p| matching::same_sound(name, &p.title, 3));
-        if !named && !cores.iter().any(|c| flat.contains(c.as_str())) {
+        let dur = s.get("dt").and_then(Json::as_f64).unwrap_or(0.0) / 1000.0;
+        let top_and_fits = rank < 3 && track.duration > 30.0 && (dur - track.duration).abs() <= 8.0;
+        if !named && !top_and_fits && !cores.iter().any(|c| flat.contains(c.as_str())) {
             continue;
         }
         if !matching::theme_mark(hint.kind, &meta) || matching::is_version_word(name) {
@@ -742,7 +839,12 @@ mod tests {
     #[test]
     fn leading_credits_are_dropped() {
         let line = |t: f64, text: &str| Line::new(t, text.into(), Vec::new());
-        let lines = [line(0.0, "作词 : Eve"), line(1.0, "编曲 : Numa"), line(12.0, "まだ止めないで"), line(20.0, "Lyrics: kept")];
+        let lines = [
+            line(0.0, "作词 : Eve"),
+            line(1.0, "编曲 : Numa"),
+            line(12.0, "まだ止めないで"),
+            line(20.0, "Lyrics: kept"),
+        ];
         let kept = without_leading_credits(&lines);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].text, "まだ止めないで");
