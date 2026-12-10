@@ -610,6 +610,21 @@ fn reading_at(time: f64, first: Option<f64>, timed: &[Candidate]) -> Option<Stri
         .map(|(_, r)| r.clone())
 }
 
+/// LRCLIB's line-timed lyrics are mostly tapped by hand while listening, so a line starts about
+/// this much before its timestamp: measured against the singing in studio recordings (median 0.32 s
+/// late, 0.12 s of which the measurement itself gives to word-timed NetEase lyrics)
+const LRCLIB_LATE: f64 = 0.2;
+
+fn earlier(lines: Vec<Line>, by: f64) -> Vec<Line> {
+    lines
+        .into_iter()
+        .map(|mut l| {
+            l.time = (l.time - by).max(0.0);
+            l
+        })
+        .collect()
+}
+
 /// The lyrics from the first sung line on: sources put credits ("作词 : …") before it
 fn without_leading_credits(lines: &[Line]) -> Vec<Line> {
     let start = lines
@@ -640,6 +655,9 @@ fn candidate_json(
         }
     }
     romanize::fill(&mut lines, &given);
+    if c.source == Source::Lrclib && !c.info.word_sync && !unsynced {
+        lines = earlier(lines, LRCLIB_LATE);
+    }
     let mut o = Map::new();
     o.insert("source".into(), c.source.name().into());
     o.insert("title".into(), c.info.title.clone().into());
@@ -710,6 +728,14 @@ mod tests {
             lines: vec![Line { time: first, text: "la".into(), words: vec![], roman: String::new() }],
             roman: Vec::new(),
         }
+    }
+
+    #[test]
+    fn hand_timed_lines_move_earlier_but_not_before_zero() {
+        let lines = vec![Line::new(0.1, "a".into(), Vec::new()), Line::new(10.0, "b".into(), Vec::new())];
+        let moved = earlier(lines, LRCLIB_LATE);
+        assert_eq!(moved[0].time, 0.0);
+        assert!((moved[1].time - 9.8).abs() < 1e-9);
     }
 
     #[test]
