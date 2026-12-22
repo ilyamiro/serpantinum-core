@@ -69,12 +69,13 @@ shell reads natively, only the focused window is followed, for screen time.
 asks for the Wayland outputs (`wl_output` 4 or later), and without a compositor it lists the
 connectors the kernel reports connected.
 
-Brightness drives the first backlight in `/sys/class/backlight`, through logind when its file is
-not writable, else the first DDC/CI display through `ddcutil`. `watch idle` serves
-`org.freedesktop.ScreenSaver` while it runs, and with `sleep-lock on` on its standard input holds a
-logind sleep delay inhibitor until the lock screen's marker file appears. Screen time counts the
-focused app once a second into the shell's sqlite database, and notifies when a daily limit from
-the shell's settings is reached.
+Brightness drives a backlight in `/sys/class/backlight`, through logind when its file is not
+writable, else the first DDC/CI display through `ddcutil`. With several backlights it takes
+`nvidia_wmi_ec_backlight` while an NVIDIA GPU is powered, then the one whose panel is connected,
+then the first. `watch idle` serves `org.freedesktop.ScreenSaver` while it runs, and with
+`sleep-lock on` on its standard input holds a logind sleep delay inhibitor until the lock screen's
+marker file appears. Screen time counts the focused app once a second into the shell's sqlite
+database, and notifies when a daily limit from the shell's settings is reached.
 
 `notify` sends a notification to whichever server owns `org.freedesktop.Notifications` on the
 session bus, with `--app`, `--icon` and `--urgency`. Each `--action NAME=LABEL` adds a button. With
