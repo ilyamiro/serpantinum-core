@@ -1,6 +1,6 @@
 [package]
 name = "serpantinum-core"
-version = "0.8.0"
+version = "0.12.0"
 edition = "2024"
 description = "A core of services for Serpantinum shell in Rust."
 license = "AGPL-3.0-or-later"
@@ -11,13 +11,18 @@ blocking = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "0.2"
 rayon = "1"
+regex = "1"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 semver = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 # The pure-Rust backend, so the binary links only glibc and needs no libwayland at run time
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = "5"
 
 [dev-dependencies]

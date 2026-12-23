@@ -1,10 +1,10 @@
 //! The objects served on the session bus. Feeds sample only while some client holds a lease,
 //! taken with `Subscribe` and ended by `Unsubscribe` or by the client leaving the bus.
 
-use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::collections::{BTreeMap, HashMap};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
@@ -12,8 +12,9 @@ use zbus::message::Header;
 use zbus::zvariant::Value;
 use zbus::{fdo, interface};
 
+use crate::bluetooth::{self, Event as BluetoothEvent, PendingTracker};
 use crate::brightness::{self, Backend, Change, Ddc};
-use crate::clipboard;
+use crate::clipboard::{self, store::Store, wayland};
 use crate::compositor::{self, Session, Waker};
 use crate::history::{self, History};
 use crate::idle::{self, Event, Inhibition, SleepLock};
@@ -41,6 +42,8 @@ pub const COMPOSITOR_PATH: &str = "/compositor";
 pub const COMPOSITOR_INTERFACE: &str = "org.serpantinum.Core.Compositor";
 pub const NETWORK_PATH: &str = "/network";
 pub const NETWORK_INTERFACE: &str = "org.serpantinum.Core.Network";
+pub const BLUETOOTH_PATH: &str = "/bluetooth";
+pub const BLUETOOTH_INTERFACE: &str = "org.serpantinum.Core.Bluetooth";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 const PRIMING: Duration = Duration::from_millis(250);
@@ -434,8 +437,8 @@ impl BrightnessFeed {
     pub fn run(&self, bus: &zbus::blocking::Connection) {
         loop {
             self.leases.wait_interval();
-            let backend = brightness::backend();
             let percent = brightness::get(&self.ddc).unwrap_or(-1);
+            let backend = brightness::backend(&self.ddc);
             *self.state.lock().unwrap() = BrightnessState { backend, percent, ready: true };
             let watch = (backend == Backend::Backlight).then(|| brightness_watch(brightness::BACKLIGHT)).flatten();
             loop {
@@ -461,17 +464,23 @@ impl BrightnessFeed {
         }
     }
 
+    /// Notes the brightness just found, and whether a display answers, which may have changed
+    fn found(&self, percent: Option<i32>) -> i32 {
+        let (backend, percent) = (brightness::backend(&self.ddc), percent.unwrap_or(-1));
+        self.update(|s| (s.backend, s.percent) = (backend, percent));
+        percent
+    }
+
+    fn get(&self) -> i32 {
+        self.found(brightness::get(&self.ddc))
+    }
+
     fn change(&self, change: Change) -> fdo::Result<i32> {
         match brightness::change(&self.ddc, change) {
-            Ok(percent) => {
-                let percent = percent.unwrap_or(-1);
-                self.update(|s| s.percent = percent);
-                Ok(percent)
-            }
+            Ok(percent) => Ok(self.found(percent)),
             Err(error) => {
-                if brightness::backend() == Backend::Ddc {
-                    let percent = self.ddc.get().unwrap_or(-1);
-                    self.update(|s| s.percent = percent);
+                if brightness::backend(&self.ddc) == Backend::Ddc {
+                    self.get();
                 }
                 Err(fdo::Error::Failed(error))
             }
@@ -1003,14 +1012,20 @@ impl ScreenTimeFeed {
     }
 }
 
-pub struct Core;
+pub struct Core {
+    pub clipboard: Arc<ClipboardFeed>,
+    pub bluetooth: Arc<BluetoothFeed>,
+}
 
 #[interface(name = "org.serpantinum.Core")]
 impl Core {
     fn quit(&self) {
-        // Exits once the reply is on its way
-        std::thread::spawn(|| {
+        let clipboard = self.clipboard.clone();
+        let bluetooth = self.bluetooth.clone();
+        std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
+            bluetooth.shutdown();
+            clipboard.hand_off();
             std::process::exit(0);
         });
     }
@@ -1150,7 +1165,7 @@ impl BrightnessControl {
     /// The brightness now, read afresh, in percent; -1 when there is nothing to read
     async fn get(&self) -> i32 {
         let feed = self.0.clone();
-        blocking::unblock(move || brightness::get(&feed.ddc).unwrap_or(-1)).await
+        blocking::unblock(move || feed.get()).await
     }
 
     /// Sets the brightness in percent and returns what it became
@@ -1166,9 +1181,10 @@ impl BrightnessControl {
         blocking::unblock(move || feed.change(Change::Step(up))).await
     }
 
+    /// backlight, ddc once a display has answered, else none
     #[zbus(property)]
     fn backend(&self) -> String {
-        brightness::backend().name().to_owned()
+        brightness::backend(&self.0.ddc).name().to_owned()
     }
 
     /// The brightness last read or set, in percent; -1 when unknown
@@ -1362,28 +1378,508 @@ impl Compositor {
     }
 }
 
-pub struct Clipboard {
-    pub home: PathBuf,
+/// The variables that locate the Wayland compositor whose clipboard is followed
+pub const CLIPBOARD_VARS: &[&str] = &["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+
+struct ClipboardState {
+    backend: &'static str,
+    ready: bool,
+    connected: bool,
+    revision: u64,
+}
+
+impl ClipboardState {
+    fn properties(&self) -> Properties {
+        vec![("Backend", self.backend.into()), ("Ready", self.ready.into()), ("Revision", self.revision.into())]
+    }
+}
+
+pub struct ClipboardFeed {
+    pub leases: Leases,
+    vars: Mutex<BTreeMap<String, String>>,
+    waker: Waker,
+    home: PathBuf,
+    path: PathBuf,
+    store: Mutex<Option<Store>>,
+    copies: Mutex<Vec<wayland::Copy>>,
+    /// The entry core serves as the selection
+    serving: Mutex<Option<i64>>,
+    state: Mutex<ClipboardState>,
+    bus: OnceLock<zbus::blocking::Connection>,
+}
+
+impl ClipboardFeed {
+    pub fn new(home: PathBuf) -> Arc<ClipboardFeed> {
+        Arc::new(ClipboardFeed {
+            leases: Leases::default(),
+            vars: Mutex::default(),
+            waker: Waker::new(),
+            path: clipboard::store_path(&home),
+            home,
+            store: Mutex::new(None),
+            copies: Mutex::default(),
+            serving: Mutex::new(None),
+            state: Mutex::new(ClipboardState { backend: "none", ready: false, connected: false, revision: 0 }),
+            bus: OnceLock::new(),
+        })
+    }
+
+    pub fn remove(&self, owner: &str) {
+        self.leases.remove(owner);
+        self.waker.wake();
+    }
+
+    /// Follows the clipboard of the compositor `vars` locate; the latest subscriber's win
+    pub fn add(&self, owner: &str, vars: HashMap<String, String>) {
+        let vars = vars.into_iter().filter(|(k, v)| CLIPBOARD_VARS.contains(&k.as_str()) && !v.is_empty()).collect();
+        *self.vars.lock().unwrap() = vars;
+        self.leases.add(owner, MIN_INTERVAL);
+        self.waker.wake();
+    }
+
+    fn publish(&self, update: impl FnOnce(&mut ClipboardState)) {
+        let changes = {
+            let mut state = self.state.lock().unwrap();
+            let before = state.properties();
+            update(&mut state);
+            changed(before, state.properties())
+        };
+        if let Some(bus) = self.bus.get() {
+            emit(bus, CLIPBOARD_PATH, CLIPBOARD_INTERFACE, changes);
+        }
+    }
+
+    /// Runs `f` on the history, opening it first when needed
+    fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        let mut store = self.store.lock().unwrap();
+        if store.is_none() {
+            *store = Some(Store::open(&self.path)?);
+        }
+        f(store.as_mut().unwrap())
+    }
+
+    /// Runs `f` on the history and signals a new revision when it reports a change
+    fn change(&self, f: impl FnOnce(&mut Store) -> Result<bool, String>) -> fdo::Result<bool> {
+        let changed = self.with_store(f).map_err(fdo::Error::Failed)?;
+        if changed {
+            self.publish(|s| s.revision += 1);
+        }
+        Ok(changed)
+    }
+
+    fn list(&self, cache: &Path, offset: u32, limit: u32) -> fdo::Result<String> {
+        let db = clipboard::cliphist::db_path(&self.home);
+        let mut imported = 0;
+        let page = self
+            .with_store(|store| {
+                imported = clipboard::import_cliphist(store, cache, &db)?;
+                clipboard::list(store, cache, &self.home, offset as usize, limit as usize)
+            })
+            .map_err(fdo::Error::Failed)?;
+        if imported > 0 {
+            self.publish(|s| s.revision += 1);
+        }
+        Ok(page)
+    }
+
+    /// Makes entry `id` the selection; false when there is no such entry or no compositor to serve it
+    fn copy(&self, id: i64) -> fdo::Result<bool> {
+        let parts = self.with_store(|store| store.parts(id)).map_err(fdo::Error::Failed)?;
+        if parts.is_empty() || !self.state.lock().unwrap().connected {
+            return Ok(false);
+        }
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.copies.lock().unwrap().push(wayland::Copy { id, parts, asked: Instant::now(), reply });
+        self.waker.wake();
+        if !answer.recv_timeout(clipboard::COPY_WAIT).unwrap_or(false) {
+            return Ok(false);
+        }
+        *self.serving.lock().unwrap() = Some(id);
+        self.change(|store| store.touch(id, wayland::now_ms()))?;
+        Ok(true)
+    }
+
+    /// Before the daemon exits: a selection it serves goes to a holder process, so it stays
+    /// pasteable
+    pub fn hand_off(&self) {
+        let Some(id) = *self.serving.lock().unwrap() else { return };
+        let parts = match self.with_store(|store| store.parts(id)) {
+            Ok(parts) if !parts.is_empty() => parts,
+            _ => return,
+        };
+        let vars = self.vars.lock().unwrap().clone();
+        if let Err(error) = clipboard::spawn_hold(&vars, &parts) {
+            eprintln!("serpantinum-core: {error}");
+        }
+    }
+
+    fn current(&self, vars: &BTreeMap<String, String>) -> bool {
+        self.leases.active() && *self.vars.lock().unwrap() == *vars
+    }
+
+    /// Follows the clipboard while anyone watches, and connects again a second after it goes away
+    pub fn run(&self, bus: &zbus::blocking::Connection) {
+        let _ = self.bus.set(bus.clone());
+        loop {
+            self.leases.wait_interval();
+            let vars = self.vars.lock().unwrap().clone();
+            match wayland::connect(&vars) {
+                Ok(mut client) => {
+                    let backend = client.backend();
+                    self.publish(|s| {
+                        s.backend = backend;
+                        s.ready = true;
+                        s.connected = true;
+                    });
+                    let host = ClipboardHost { feed: self, vars: &vars };
+                    if let Err(error) = client.run(&host) {
+                        eprintln!("serpantinum-core: lost the clipboard: {error}");
+                    }
+                    self.publish(|s| s.connected = false);
+                    *self.serving.lock().unwrap() = None;
+                }
+                Err(wayland::ConnectError::Unsupported) => {
+                    self.publish(|s| {
+                        s.backend = "none";
+                        s.ready = true;
+                    });
+                    while self.current(&vars) {
+                        if locks::wait_readable(&[self.waker.fd()]).is_some() {
+                            self.waker.drain();
+                        }
+                    }
+                }
+                Err(wayland::ConnectError::Failed(error)) => {
+                    eprintln!("serpantinum-core: cannot follow the clipboard: {error}");
+                }
+            }
+            for copy in self.copies.lock().unwrap().drain(..) {
+                let _ = copy.reply.send(false);
+            }
+            if self.current(&vars) {
+                self.leases.sleep(RECONNECT);
+            }
+        }
+    }
+}
+
+struct ClipboardHost<'a> {
+    feed: &'a ClipboardFeed,
+    vars: &'a BTreeMap<String, String>,
+}
+
+impl wayland::Host for ClipboardHost<'_> {
+    fn waker_fd(&self) -> RawFd {
+        self.feed.waker.fd()
+    }
+
+    fn drain_waker(&self) {
+        self.feed.waker.drain();
+    }
+
+    fn wanted(&self) -> bool {
+        self.feed.current(self.vars)
+    }
+
+    fn copies(&self) -> Vec<wayland::Copy> {
+        std::mem::take(&mut *self.feed.copies.lock().unwrap())
+    }
+
+    fn released(&self, id: i64) {
+        let mut serving = self.feed.serving.lock().unwrap();
+        if *serving == Some(id) {
+            *serving = None;
+        }
+    }
+
+    fn captured(&self, parts: Vec<(String, Vec<u8>)>, at: i64) {
+        match self.feed.change(|store| clipboard::record(store, parts, at).map(|id| id.is_some())) {
+            Ok(_) => {}
+            Err(error) => eprintln!("serpantinum-core: cannot keep a copy: {error}"),
+        }
+    }
+}
+
+pub struct Clipboard(pub Arc<ClipboardFeed>);
+
+fn entry_id(id: &str) -> fdo::Result<i64> {
+    id.trim().parse().map_err(|_| fdo::Error::InvalidArgs(format!("not an entry id: {id}")))
 }
 
 #[interface(name = "org.serpantinum.Core.Clipboard")]
 impl Clipboard {
-    /// A page of the history as a JSON array; images are decoded into `cache_dir`
-    async fn list(&self, cache_dir: String, offset: u32, limit: u32) -> String {
-        let home = self.home.clone();
-        blocking::unblock(move || clipboard::list(Path::new(&cache_dir), &home, offset as usize, limit as usize)).await
+    /// Follows the clipboard of the compositor `env` locates (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`)
+    /// until this client unsubscribes
+    fn subscribe(&self, #[zbus(header)] header: Header<'_>, env: HashMap<String, String>) -> fdo::Result<()> {
+        self.0.add(&owner(&header)?, env);
+        Ok(())
     }
 
-    async fn toggle_pin(&self, cache_dir: String, id: String) {
-        blocking::unblock(move || clipboard::toggle_pin(Path::new(&cache_dir), &id)).await
+    fn unsubscribe(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
+        self.0.remove(&owner(&header)?);
+        Ok(())
     }
 
-    async fn delete(&self, cache_dir: String, id: String) {
-        blocking::unblock(move || clipboard::delete(Path::new(&cache_dir), &id)).await
+    /// A page of the history as a JSON array, pinned entries first; images are written into
+    /// `cache_dir`. The first call imports cliphist's history.
+    async fn list(&self, cache_dir: String, offset: u32, limit: u32) -> fdo::Result<String> {
+        let feed = self.0.clone();
+        blocking::unblock(move || feed.list(Path::new(&cache_dir), offset, limit)).await
     }
 
-    async fn wipe(&self, cache_dir: String) {
-        blocking::unblock(move || clipboard::wipe(Path::new(&cache_dir))).await
+    /// The whole text of an entry; empty for images
+    async fn text(&self, id: String) -> fdo::Result<String> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.with_store(|store| store.text(id)).map(Option::unwrap_or_default))
+            .await
+            .map_err(fdo::Error::Failed)
+    }
+
+    /// Makes an entry the selection, served by core, and moves it to the top
+    async fn copy(&self, id: String) -> fdo::Result<bool> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.copy(id)).await
+    }
+
+    async fn toggle_pin(&self, _cache_dir: String, id: String) -> fdo::Result<()> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.change(|store| store.toggle_pin(id))).await.map(|_| ())
+    }
+
+    async fn delete(&self, cache_dir: String, id: String) -> fdo::Result<()> {
+        let (feed, id) = (self.0.clone(), entry_id(&id)?);
+        blocking::unblock(move || feed.change(|store| clipboard::delete(store, Path::new(&cache_dir), id)))
+            .await
+            .map(|_| ())
+    }
+
+    async fn wipe(&self, cache_dir: String) -> fdo::Result<()> {
+        let feed = self.0.clone();
+        blocking::unblock(move || feed.change(|store| clipboard::wipe(store, Path::new(&cache_dir)).map(|()| true)))
+            .await
+            .map(|_| ())
+    }
+
+    /// The protocol the clipboard is followed over, or none
+    #[zbus(property)]
+    fn backend(&self) -> String {
+        self.0.state.lock().unwrap().backend.to_owned()
+    }
+
+    /// Counts changes of the history
+    #[zbus(property)]
+    fn revision(&self) -> u64 {
+        self.0.state.lock().unwrap().revision
+    }
+
+    #[zbus(property)]
+    fn ready(&self) -> bool {
+        self.0.state.lock().unwrap().ready
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BluetoothRegistration {
+    Idle,
+    Registered,
+    WaitingForBlueZ,
+    RetryAfterError,
+}
+
+pub struct BluetoothFeed {
+    pub leases: Leases,
+    env: Arc<Mutex<HashMap<String, String>>>,
+    pending: Arc<PendingTracker>,
+    events: Mutex<std::sync::mpsc::Sender<BluetoothEvent>>,
+    receiver: Mutex<Option<std::sync::mpsc::Receiver<BluetoothEvent>>>,
+    system: Mutex<Option<zbus::blocking::Connection>>,
+}
+
+impl BluetoothFeed {
+    pub fn new() -> Arc<BluetoothFeed> {
+        let (events, receiver) = std::sync::mpsc::channel();
+        Arc::new(BluetoothFeed {
+            leases: Leases::default(),
+            env: Arc::default(),
+            pending: Arc::default(),
+            events: Mutex::new(events),
+            receiver: Mutex::new(Some(receiver)),
+            system: Mutex::new(None),
+        })
+    }
+
+    fn notify(&self, event: BluetoothEvent) {
+        let _ = self.events.lock().unwrap().send(event);
+    }
+
+    pub fn add(&self, owner: &str, env: HashMap<String, String>) {
+        *self.env.lock().unwrap() = env;
+        self.leases.add(owner, MIN_INTERVAL);
+        self.notify(BluetoothEvent::Changed);
+    }
+
+    pub fn remove(&self, owner: &str) {
+        self.leases.remove(owner);
+        self.notify(BluetoothEvent::Changed);
+    }
+
+    pub fn shutdown(&self) {
+        self.pending.cancel_all();
+        if let Some(conn) = self.system.lock().unwrap().as_ref() {
+            bluetooth::unregister_agent(conn);
+            let _ = conn.object_server().remove::<bluetooth::Agent, _>(bluetooth::AGENT_PATH);
+        }
+    }
+
+    pub fn run(&self) {
+        let receiver = self.receiver.lock().unwrap().take().expect("the bluetooth feed runs once");
+        let events = self.events.lock().unwrap().clone();
+        let timeout = bluetooth::prompt_timeout();
+        let mut system: Option<zbus::blocking::Connection> = None;
+        let mut serving = false;
+        let mut reg = BluetoothRegistration::Idle;
+        let mut skipped_logged = false;
+
+        let teardown = |system: &Option<zbus::blocking::Connection>,
+                        serving: &mut bool,
+                        reg: &mut BluetoothRegistration,
+                        pending: &PendingTracker| {
+            if *reg == BluetoothRegistration::Registered
+                && let Some(conn) = system
+            {
+                bluetooth::unregister_agent(conn);
+            }
+            *reg = BluetoothRegistration::Idle;
+            pending.cancel_all();
+            if *serving {
+                if let Some(conn) = system {
+                    let _ = conn.object_server().remove::<bluetooth::Agent, _>(bluetooth::AGENT_PATH);
+                }
+                *serving = false;
+            }
+        };
+
+        loop {
+            if !self.leases.active() {
+                teardown(&system, &mut serving, &mut reg, &self.pending);
+                skipped_logged = false;
+                self.leases.wait_interval();
+                while receiver.try_recv().is_ok() {}
+                continue;
+            }
+
+            let env = self.env.lock().unwrap().clone();
+            if bluetooth::should_skip_desktop(&env) {
+                if !skipped_logged {
+                    let desktop = env.get("XDG_CURRENT_DESKTOP").map(String::as_str).unwrap_or_default();
+                    eprintln!("serpantinum-core: skipping Bluetooth pairing agent on desktop {desktop}");
+                    skipped_logged = true;
+                }
+                teardown(&system, &mut serving, &mut reg, &self.pending);
+                if receiver.recv().is_err() {
+                    return;
+                }
+                continue;
+            }
+            skipped_logged = false;
+
+            if system.is_none() {
+                match zbus::blocking::Connection::system() {
+                    Ok(conn) => {
+                        bluetooth::follow_bluez(&conn, events.clone());
+                        *self.system.lock().unwrap() = Some(conn.clone());
+                        system = Some(conn);
+                    }
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot connect to the system bus for Bluetooth: {error}");
+                        let _ = receiver.recv_timeout(RECONNECT);
+                        continue;
+                    }
+                }
+            }
+
+            let conn = system.as_ref().unwrap();
+            if !serving {
+                let agent = bluetooth::Agent::new(
+                    conn.clone(),
+                    self.env.clone(),
+                    self.pending.clone(),
+                    events.clone(),
+                    timeout,
+                );
+                match conn.object_server().at(bluetooth::AGENT_PATH, agent) {
+                    Ok(_) => serving = true,
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot serve Bluetooth agent: {error}");
+                        let _ = receiver.recv_timeout(RECONNECT);
+                        continue;
+                    }
+                }
+            }
+
+            if reg == BluetoothRegistration::Idle {
+                match bluetooth::register_agent(conn) {
+                    Ok(()) => reg = BluetoothRegistration::Registered,
+                    Err(error) if bluetooth::is_service_unavailable(&error) => {
+                        reg = BluetoothRegistration::WaitingForBlueZ;
+                    }
+                    Err(error) => {
+                        eprintln!("serpantinum-core: cannot register Bluetooth agent: {error}");
+                        reg = BluetoothRegistration::RetryAfterError;
+                    }
+                }
+            }
+
+            let event = match reg {
+                BluetoothRegistration::RetryAfterError => match receiver.recv_timeout(RECONNECT) {
+                    Ok(event) => Some(event),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        reg = BluetoothRegistration::Idle;
+                        None
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+                _ => match receiver.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => return,
+                },
+            };
+
+            match event {
+                None | Some(BluetoothEvent::Changed) => {}
+                Some(BluetoothEvent::BlueZChanged(true)) => {
+                    self.pending.cancel_all();
+                    reg = BluetoothRegistration::Idle;
+                }
+                Some(BluetoothEvent::BlueZChanged(false) | BluetoothEvent::Released) => {
+                    self.pending.cancel_all();
+                    reg = BluetoothRegistration::WaitingForBlueZ;
+                }
+                Some(BluetoothEvent::SystemLost) => {
+                    self.pending.cancel_all();
+                    serving = false;
+                    reg = BluetoothRegistration::Idle;
+                    *self.system.lock().unwrap() = None;
+                    system = None;
+                    let _ = receiver.recv_timeout(RECONNECT);
+                }
+            }
+        }
+    }
+}
+
+pub struct Bluetooth(pub Arc<BluetoothFeed>);
+
+#[interface(name = "org.serpantinum.Core.Bluetooth")]
+impl Bluetooth {
+    fn subscribe(&self, #[zbus(header)] header: Header<'_>, env: HashMap<String, String>) -> fdo::Result<()> {
+        self.0.add(&owner(&header)?, env);
+        Ok(())
+    }
+
+    fn unsubscribe(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
+        self.0.remove(&owner(&header)?);
+        Ok(())
     }
 }
 

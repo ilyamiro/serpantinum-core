@@ -1,20 +1,22 @@
 //! Screen brightness. A backlight in /sys/class/backlight is read directly and written directly
 //! when permitted, else through logind, as brightnessctl does; percentages round the way it rounds
-//! them. Without a backlight, the first DDC/CI display is driven with ddcutil, its bus and maximum
-//! cached in the shell's run directory and every call serialized by the same lock file the shell's
-//! script used.
+//! them. Without a backlight, the first display that answers over DDC/CI is driven with ddcutil,
+//! its bus and maximum cached in the shell's run directory and every call serialized by the same
+//! lock file the shell's script used.
 
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const BACKLIGHT: &str = "/sys/class/backlight";
 const DETECT_TIMEOUT: Duration = Duration::from_secs(15);
 const VCP_TIMEOUT: Duration = Duration::from_secs(5);
 const STEP: i32 = 5;
+const DDCUTIL: &str = "ddcutil";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -97,13 +99,22 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
-pub fn backend() -> Backend {
+/// What may control the brightness here: `Ddc` only tells that ddcutil is there to try
+fn candidate() -> Backend {
     if backlight(Path::new(BACKLIGHT)).is_some() {
         Backend::Backlight
-    } else if on_path("ddcutil") {
+    } else if on_path(DDCUTIL) {
         Backend::Ddc
     } else {
         Backend::None
+    }
+}
+
+/// What controls the brightness: `Ddc` only once a display has answered
+pub fn backend(ddc: &Ddc) -> Backend {
+    match candidate() {
+        Backend::Ddc if !ddc.answers() => Backend::None,
+        found => found,
     }
 }
 
@@ -166,21 +177,21 @@ fn output(command: &mut Command, timeout: Duration) -> Option<String> {
     status.success().then_some(text)
 }
 
-/// The I2C bus of the first valid display in `ddcutil detect --brief`
-pub fn parse_detect(text: &str) -> Option<u32> {
+/// The I2C buses of the valid displays in `ddcutil detect --brief`
+pub fn parse_detect(text: &str) -> Vec<u32> {
     let mut valid = false;
+    let mut buses = Vec::new();
     for line in text.lines() {
-        if line.starts_with("Invalid display") {
-            valid = false;
-        } else if line.starts_with("Display ") {
-            valid = true;
+        if line.starts_with(|c: char| !c.is_whitespace()) {
+            valid = line.starts_with("Display ");
         }
         if valid && line.contains("I2C bus:") {
-            let field = line.split_whitespace().nth(2)?;
-            return field.rsplit_once("/i2c-").map_or(field, |(_, n)| n).parse().ok();
+            let bus: Option<u32> =
+                line.split_whitespace().nth(2).and_then(|f| f.rsplit_once("/i2c-").map_or(f, |(_, n)| n).parse().ok());
+            buses.extend(bus);
         }
     }
-    None
+    buses
 }
 
 /// The current and maximum value in `ddcutil --brief getvcp 10`
@@ -193,13 +204,25 @@ pub fn parse_vcp(text: &str) -> Option<(i64, i64)> {
 
 /// The ddcutil side, with its cache file of `bus [max]` and its lock file
 pub struct Ddc {
+    program: PathBuf,
     cache: PathBuf,
     lock: PathBuf,
+    /// Whether a display has answered and has not gone away since
+    answers: AtomicBool,
 }
 
 impl Ddc {
     pub fn new(run_dir: &Path) -> Ddc {
-        Ddc { cache: run_dir.join("brightness-ddc"), lock: run_dir.join("brightness-ddc.lock") }
+        Ddc {
+            program: DDCUTIL.into(),
+            cache: run_dir.join("brightness-ddc"),
+            lock: run_dir.join("brightness-ddc.lock"),
+            answers: AtomicBool::new(false),
+        }
+    }
+
+    pub fn answers(&self) -> bool {
+        self.answers.load(Ordering::Relaxed)
     }
 
     /// Runs `f` holding the lock, shared with any other ddcutil caller of the shell
@@ -221,31 +244,38 @@ impl Ddc {
         (fields.next().and_then(|b| b.parse().ok()), fields.next().and_then(|m| m.parse().ok()).filter(|m| *m > 0))
     }
 
-    fn bus(&self) -> Option<u32> {
+    /// The cached bus, else that of every display found; a display that went away answers no more
+    fn buses(&self) -> Vec<u32> {
         if let (Some(bus), _) = self.cached()
             && Path::new(&format!("/dev/i2c-{bus}")).exists()
         {
-            return Some(bus);
+            return vec![bus];
         }
-        let text = output(Command::new("ddcutil").args(["detect", "--brief"]), DETECT_TIMEOUT)?;
-        let bus = parse_detect(&text)?;
-        let _ = std::fs::write(&self.cache, format!("{bus}\n"));
-        Some(bus)
+        let found = output(Command::new(&self.program).args(["detect", "--brief"]), DETECT_TIMEOUT)
+            .map(|text| parse_detect(&text))
+            .unwrap_or_default();
+        if found.is_empty() {
+            self.answers.store(false, Ordering::Relaxed);
+        }
+        found
     }
 
+    fn ask(&self, bus: u32) -> Option<(i64, i64)> {
+        let args = ["--bus", &bus.to_string(), "--brief", "getvcp", "10"];
+        parse_vcp(&output(Command::new(&self.program).args(args), VCP_TIMEOUT)?)
+    }
+
+    /// The bus, brightness and maximum of the first display that answers
     fn read(&self) -> Option<(u32, i64, i64)> {
         for _ in 0..2 {
-            let bus = self.bus()?;
-            let Some(text) = output(
-                Command::new("ddcutil").args(["--bus", &bus.to_string(), "--brief", "getvcp", "10"]),
-                VCP_TIMEOUT,
-            ) else {
-                let _ = std::fs::remove_file(&self.cache);
-                continue;
-            };
-            let (current, max) = parse_vcp(&text)?;
-            let _ = std::fs::write(&self.cache, format!("{bus} {max}\n"));
-            return Some((bus, current, max));
+            for bus in self.buses() {
+                if let Some((current, max)) = self.ask(bus) {
+                    let _ = std::fs::write(&self.cache, format!("{bus} {max}\n"));
+                    self.answers.store(true, Ordering::Relaxed);
+                    return Some((bus, current, max));
+                }
+            }
+            let _ = std::fs::remove_file(&self.cache);
         }
         None
     }
@@ -265,7 +295,8 @@ impl Ddc {
             };
             let raw = i64::from(percent) * max / 100;
             let args = ["--bus", &bus.to_string(), "setvcp", "10", &raw.to_string()];
-            if output(Command::new("ddcutil").args(args), VCP_TIMEOUT).is_some() {
+            if output(Command::new(&self.program).args(args), VCP_TIMEOUT).is_some() {
+                self.answers.store(true, Ordering::Relaxed);
                 return Some(());
             }
             let _ = std::fs::remove_file(&self.cache);
@@ -298,7 +329,7 @@ pub fn run_dir() -> PathBuf {
 
 /// The brightness now, in percent; `None` when there is nothing to read
 pub fn get(ddc: &Ddc) -> Option<i32> {
-    match backend() {
+    match candidate() {
         Backend::Backlight => backlight(Path::new(BACKLIGHT)).map(|d| d.percent()),
         Backend::Ddc => ddc.get(),
         Backend::None => None,
@@ -307,7 +338,7 @@ pub fn get(ddc: &Ddc) -> Option<i32> {
 
 /// Sets an absolute percentage, or moves by `STEP` with `raise`; the percentage reached
 pub fn change(ddc: &Ddc, change: Change) -> Result<Option<i32>, String> {
-    match backend() {
+    match candidate() {
         Backend::Backlight => {
             let device = backlight(Path::new(BACKLIGHT)).ok_or("the backlight went away")?;
             let value = match change {
@@ -375,8 +406,10 @@ mod tests {
     #[test]
     fn ddcutil_output_is_parsed() {
         let detect = "Invalid display\n   I2C bus:  /dev/i2c-3\n\nDisplay 1\n   I2C bus:  /dev/i2c-6\n   Monitor: X\n";
-        assert_eq!(parse_detect(detect), Some(6));
-        assert_eq!(parse_detect("No displays found"), None);
+        assert_eq!(parse_detect(detect), [6]);
+        let two = "Display 1\n   I2C bus:  /dev/i2c-4\n\nPhantom display\n   I2C bus:  /dev/i2c-5\n\nDisplay 2\n   I2C bus:  /dev/i2c-7\n";
+        assert_eq!(parse_detect(two), [4, 7]);
+        assert!(parse_detect("No displays found").is_empty());
         assert_eq!(parse_vcp("VCP 10 C 50 100\n"), Some((50, 100)));
         assert_eq!(parse_vcp("VCP 10 ERR"), None);
         assert_eq!(parse_vcp("VCP 10 C 50 0"), None);
@@ -390,5 +423,65 @@ mod tests {
         std::fs::write(dir.path().join("brightness-ddc"), "6 100\n").unwrap();
         assert_eq!(ddc.cached(), (Some(6), Some(100)));
         assert_eq!(ddc.locked(|| Some(1)), Some(1));
+    }
+
+    /// A ddcutil that finds the displays in `displays` and gets an answer from the buses in `answering`
+    fn fake(dir: &Path, displays: &str, answering: &str) -> Ddc {
+        let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$*" >> calls
+case "$*" in
+    "detect --brief") for bus in $(cat displays); do printf 'Display 1\n   I2C bus:  /dev/i2c-%s\n' "$bus"; done ;;
+    *getvcp*) grep -qw "$2" answering && echo "VCP 10 C 40 80" ;;
+    *setvcp*) grep -qw "$2" answering ;;
+esac
+"#;
+        let program = dir.join("ddcutil");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        connect(dir, displays, answering);
+        Ddc { program, ..Ddc::new(dir) }
+    }
+
+    fn connect(dir: &Path, displays: &str, answering: &str) {
+        std::fs::write(dir.join("displays"), displays).unwrap();
+        std::fs::write(dir.join("answering"), answering).unwrap();
+    }
+
+    #[test]
+    fn a_display_without_ddc_does_not_count_as_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let ddc = fake(dir.path(), "904", "");
+        assert!(!ddc.answers());
+        assert_eq!((ddc.get(), ddc.set(30), ddc.adjust(5)), (None, None, None));
+        assert!(!ddc.answers());
+    }
+
+    #[test]
+    fn the_first_display_that_answers_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let ddc = fake(dir.path(), "904 907", "907");
+        assert_eq!(ddc.get(), Some(50));
+        assert!(ddc.answers());
+        assert_eq!(ddc.cached(), (Some(907), Some(80)));
+        assert_eq!(ddc.set(25), Some(25));
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().last(), Some("--bus 907 setvcp 10 20"));
+    }
+
+    #[test]
+    fn a_display_is_noticed_when_it_starts_or_stops_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let ddc = fake(dir.path(), "904", "");
+        assert_eq!(ddc.get(), None);
+        connect(dir.path(), "904", "904");
+        assert_eq!(ddc.adjust(5), Some(55));
+        assert!(ddc.answers());
+        connect(dir.path(), "904", "");
+        assert_eq!(ddc.get(), None);
+        assert!(ddc.answers(), "a display that is still there may only be asleep");
+        connect(dir.path(), "", "");
+        assert_eq!(ddc.get(), None);
+        assert!(!ddc.answers());
     }
 }

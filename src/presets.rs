@@ -1,6 +1,6 @@
 //! The settings presets: JSON files in a presets directory, each holding the settings, the layout
 //! snapshots and the widget layouts of the moment it was saved, next to the screenshots of its bar,
-//! dock and widgets. Every mode but `widgets` ends by listing the presets.
+//! dock, widgets and lockscreen. Every mode but `widgets` ends by listing the presets.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -110,7 +110,7 @@ fn truthy(value: &Json) -> bool {
     }
 }
 
-/// The names of the screenshots a preset's bar, dock and widgets snapshots point to, or none when
+/// The names of the screenshots a preset's bar, dock, widgets and lockscreen snapshots point to, or none when
 /// the preset cannot be read
 fn snapshot_files(path: &Path) -> Result<BTreeSet<String>, String> {
     let Some(Json::Object(preset)) = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()) else {
@@ -121,7 +121,7 @@ fn snapshot_files(path: &Path) -> Result<BTreeSet<String>, String> {
         Some(other) if truthy(other) => return Err(format!("{}: snapshot is not a JSON object", path.display())),
         _ => Map::new(),
     };
-    Ok(["bar", "dock", "widgets"]
+    Ok(["bar", "dock", "widgets", "lockscreen", "lockpanel"]
         .iter()
         .filter_map(|layer| snapshot.get(*layer)?.get("file")?.as_str().filter(|f| !f.is_empty()))
         .map(|file| file.rsplit('/').next().unwrap_or(file).to_owned())

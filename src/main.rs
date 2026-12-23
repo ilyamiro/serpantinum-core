@@ -1,13 +1,17 @@
+mod bluetooth;
 mod brightness;
+mod claim;
 mod cli;
 mod clipboard;
 mod compositor;
 mod dbus;
 mod history;
 mod idle;
+mod keymap;
 mod launcher;
 mod leases;
 mod locks;
+mod lyrics;
 mod monitors;
 mod network;
 mod notify;
@@ -25,9 +29,10 @@ use zbus::blocking::fdo::DBusProxy;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::dbus::{
-    BRIGHTNESS_PATH, BUS_NAME, BrightnessControl, BrightnessFeed, CLIPBOARD_PATH, COMPOSITOR_PATH, Clipboard,
-    Compositor, CompositorFeed, Core, IDLE_PATH, Idle, IdleFeed, LOCKS_PATH, LockFeed, LockState, NETWORK_PATH,
-    Network, NetworkFeed, SCREENTIME_PATH, SYSINFO_PATH, ScreenSaver, ScreenTime, ScreenTimeFeed, SysFeed, SysInfo,
+    BLUETOOTH_PATH, BRIGHTNESS_PATH, BUS_NAME, Bluetooth, BluetoothFeed, BrightnessControl, BrightnessFeed,
+    CLIPBOARD_PATH, COMPOSITOR_PATH, Clipboard, ClipboardFeed, Compositor, CompositorFeed, Core, IDLE_PATH, Idle,
+    IdleFeed, LOCKS_PATH, LockFeed, LockState, NETWORK_PATH, Network, NetworkFeed, SCREENTIME_PATH, SYSINFO_PATH,
+    ScreenSaver, ScreenTime, ScreenTimeFeed, SysFeed, SysInfo,
 };
 
 enum Outcome {
@@ -68,14 +73,16 @@ fn run() -> Result<Outcome, String> {
     let brightness = BrightnessFeed::new();
     let idle = IdleFeed::new();
     let network = NetworkFeed::new();
+    let bluetooth = BluetoothFeed::new();
     let screentime = ScreenTimeFeed::new(compositor.clone());
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let clipboard = ClipboardFeed::new(home);
 
     let server = bus.object_server();
-    server.at("/", Core).map_err(|e| e.to_string())?;
+    server.at("/", Core { clipboard: clipboard.clone(), bluetooth: bluetooth.clone() }).map_err(|e| e.to_string())?;
     server.at(SYSINFO_PATH, SysInfo(sysinfo.clone())).map_err(|e| e.to_string())?;
     server.at(LOCKS_PATH, LockState(locks.clone())).map_err(|e| e.to_string())?;
-    server.at(CLIPBOARD_PATH, Clipboard { home }).map_err(|e| e.to_string())?;
+    server.at(CLIPBOARD_PATH, Clipboard(clipboard.clone())).map_err(|e| e.to_string())?;
     server.at(BRIGHTNESS_PATH, BrightnessControl(brightness.clone())).map_err(|e| e.to_string())?;
     server.at(IDLE_PATH, Idle(idle.clone())).map_err(|e| e.to_string())?;
     for path in idle::SCREENSAVER_PATHS {
@@ -84,6 +91,7 @@ fn run() -> Result<Outcome, String> {
     server.at(SCREENTIME_PATH, ScreenTime(screentime.clone())).map_err(|e| e.to_string())?;
     server.at(COMPOSITOR_PATH, Compositor(compositor.clone())).map_err(|e| e.to_string())?;
     server.at(NETWORK_PATH, Network(network.clone())).map_err(|e| e.to_string())?;
+    server.at(BLUETOOTH_PATH, Bluetooth(bluetooth.clone())).map_err(|e| e.to_string())?;
 
     // Listen before taking the name, so no client can subscribe and leave unnoticed
     let departures = DBusProxy::new(&bus).and_then(|p| p.receive_name_owner_changed()).map_err(|e| e.to_string())?;
@@ -134,6 +142,16 @@ fn run() -> Result<Outcome, String> {
         std::thread::spawn(move || feed.run(&bus));
     }
 
+    {
+        let feed = bluetooth.clone();
+        std::thread::spawn(move || feed.run());
+    }
+
+    {
+        let (feed, bus) = (clipboard.clone(), bus.clone());
+        std::thread::spawn(move || feed.run(&bus));
+    }
+
     for signal in departures {
         let Ok(args) = signal.args() else { continue };
         if args.new_owner().is_none() {
@@ -143,7 +161,9 @@ fn run() -> Result<Outcome, String> {
             brightness.remove(args.name());
             idle.remove(args.name());
             network.remove(args.name());
+            bluetooth.remove(args.name());
             screentime.leases.remove(args.name());
+            clipboard.remove(args.name());
         }
     }
     Err("lost the session bus".to_owned())

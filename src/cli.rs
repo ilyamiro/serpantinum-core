@@ -1,7 +1,7 @@
 //! The command line client. It starts the daemon when needed and prints what it serves as JSON, so
 //! the shell reads it from a process's output with no D-Bus code of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -19,13 +19,16 @@ use zbus::names::{BusName, InterfaceName};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::Value;
 
+use crate::bluetooth::BLUETOOTH_VARS;
+use crate::clipboard::{self, store::Store};
 use crate::compositor::{SESSION_VARS, Session};
 use crate::dbus::{
-    BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE, CLIPBOARD_PATH, COMPOSITOR_INTERFACE,
-    COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH, LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE,
-    NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH, SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
+    BLUETOOTH_INTERFACE, BLUETOOTH_PATH, BRIGHTNESS_INTERFACE, BRIGHTNESS_PATH, BUS_NAME, CLIPBOARD_INTERFACE,
+    CLIPBOARD_PATH, CLIPBOARD_VARS, COMPOSITOR_INTERFACE, COMPOSITOR_PATH, CORE_INTERFACE, IDLE_INTERFACE, IDLE_PATH,
+    LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH,
+    SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
-use crate::{launcher, monitors, notify, plugins, presets, screentime, system, wallpaper};
+use crate::{claim, keymap, launcher, lyrics, monitors, notify, plugins, presets, screentime, system, wallpaper};
 
 pub const USAGE: &str = "\
 Usage: serpantinum-core [COMMAND]
@@ -49,6 +52,9 @@ Commands:
   watch brightness              Print the brightness in percent and its backend now and on every change
   watch network                 Print NetworkManager's connectivity and every interface's first IPv4
                                 address and Wi-Fi frequency in MHz now and on every change
+  watch clipboard               Keep the clipboard history of the Wayland compositor in
+                                WAYLAND_DISPLAY while running, and print its revision and the
+                                protocol followed now and whenever the history changes
   watch idle MARKER             Serve org.freedesktop.ScreenSaver while running and print
                                 \"inhibit 1\" or \"inhibit 0\" when apps start or stop inhibiting idle,
                                 \"sleep\" and \"wake\" around sleep, and \"log ...\" lines. Reads
@@ -57,7 +63,8 @@ Commands:
   brightness [get]              Print the brightness in percent, or -1 when there is nothing to read
   brightness set PERCENT        Set the brightness
   brightness raise|lower        Raise or lower the brightness by 5 percent
-  brightness backend            Print backlight, ddc or none
+  brightness backend            Print backlight, ddc when a display answers over DDC/CI, or none
+  bluetooth agent               Register a BlueZ pairing agent while running
   screentime track              Count the focused app's screen time while running
   screentime stats [DATE]       Print the screen time statistics of DATE (YYYY-MM-DD, default today);
                                 --app CLASS for one app, --db-dir DIR for another database
@@ -106,18 +113,48 @@ Commands:
                                 a value each, and --allow-any-host to accept other https and
                                 file URLs. Their defaults are under the XDG directories. Needs no
                                 daemon
-  clipboard list OFFSET LIMIT   Print a page of the clipboard history
+  clipboard list OFFSET LIMIT   Print a page of the clipboard history, pinned entries first. The
+                                first list imports cliphist's history
+  clipboard text ID             Print the whole text of an entry, as it is
+  clipboard copy ID             Make an entry the clipboard, served by the daemon, or by a process
+                                of its own when the daemon follows no clipboard. ID may be a line
+                                of clipboard export
   clipboard pin ID              Pin or unpin an entry
   clipboard delete ID           Delete an entry
   clipboard wipe                Delete the whole history
+  clipboard export              Print the history as cliphist list does: an id, a tab and a
+                                preview per line, pinned entries first. Needs no daemon
+  clipboard decode [LINE]       Print an entry as it pastes on its own, as cliphist decode does,
+                                taking its id from LINE or from the first line of stdin, so
+                                export | fuzzel -d | serpantinum-core clipboard decode | wl-copy
+                                works. Needs no daemon
+  clipboard export-db PATH      Write the history to a new cliphist database at PATH, which must
+                                not exist yet. Needs no daemon
+  lyrics find [OPTIONS]         Search NetEase and LRCLIB for the synced lyrics of a track and print
+                                its lines with their times, timed word by word when a source has
+                                them, or an empty array. Options: --title, --artist, --album and
+                                --length, the MPRIS length in seconds, milliseconds or
+                                microseconds. Needs no daemon
+  lyrics file PATH              Print the lines of a local LRC, enhanced LRC, YRC or word-timed
+                                JSON lyrics file. Needs no daemon
   notify [OPTIONS] SUMMARY [BODY]
                                 Show a desktop notification. Options: --app NAME, --icon ICON
                                 (a name or a path), --urgency low|normal|critical, and
                                 --action NAME=LABEL for a button, repeatable. With buttons it waits and prints the name
-                                of the one clicked, or nothing when the notification closes. Text
+                                of the one clicked, or nothing when the notification closes;
+                                --no-wait returns at once and leaves the click to the server. Text
                                 after -- is never read as an option. Needs no daemon
+  notifications claim PID       Let the process PID, which waits for org.freedesktop.Notifications,
+                                have it: stop mako, dunst and other standalone notification daemons
+                                that own it, and leave any other owner alone. Returns once PID owns
+                                the name. Needs no daemon
+  keymap                        Print the keyboard layouts, variants and options in use: those of the
+                                Wayland compositor in WAYLAND_DISPLAY, else the system's. unmatched
+                                lists what the keymap holds that no option is known for. Needs no
+                                daemon
 
-Every command except notify prints JSON, one object or array per line.
+Every command except notify and clipboard text, export and decode prints JSON, one object or array
+per line.
 
 Options:
   --cache-dir DIR  Where clipboard commands keep decoded images and pins
@@ -125,6 +162,8 @@ Options:
   -V, --version    Show the version";
 
 const WAIT: Duration = Duration::from_secs(2);
+/// The daemon may first hand the selection it serves to a holder
+const STOP_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Asks a little after a bucket should complete, so the sample is there
@@ -140,6 +179,7 @@ const HIDDEN_PROPERTIES: &[&str] = &["Samples", "Ready"];
 enum Lease {
     Every(Duration),
     Session,
+    Env(&'static [&'static str]),
     Plain,
 }
 
@@ -217,6 +257,13 @@ fn command(args: &[String]) -> Result<()> {
     {
         return plugins_command(rest);
     }
+    if let Some((first, rest)) = args.split_first()
+        && first == "lyrics"
+    {
+        let request = lyrics::parse(rest).map_err(usage)?;
+        print(&lyrics::run(&request).map_err(failed)?);
+        return Ok(());
+    }
     let (positional, options) = options(args)?;
     if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {
         return Err(usage(format!("unknown option --{name}")));
@@ -250,7 +297,14 @@ fn command(args: &[String]) -> Result<()> {
         ["watch", "compositor"] => watch(COMPOSITOR_PATH, COMPOSITOR_INTERFACE, Lease::Session),
         ["watch", "brightness"] => watch(BRIGHTNESS_PATH, BRIGHTNESS_INTERFACE, Lease::Plain),
         ["watch", "network"] => watch(NETWORK_PATH, NETWORK_INTERFACE, Lease::Plain),
+        ["watch", "clipboard"] => {
+            // The watcher holds the lease that records the clipboard, so it goes with the shell
+            // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+            watch(CLIPBOARD_PATH, CLIPBOARD_INTERFACE, Lease::Env(CLIPBOARD_VARS))
+        }
         ["brightness", rest @ ..] => brightness(rest),
+        ["bluetooth", "agent"] => run_bluetooth_agent(),
         ["watch", "idle", marker] => watch_idle(marker),
         ["screentime", "track"] => track_screentime(),
         ["launcher", "rank"] => {
@@ -275,6 +329,17 @@ fn command(args: &[String]) -> Result<()> {
                     .to_string(),
             );
             Ok(())
+        }
+        ["keymap"] => {
+            let keymap = keymap::current().ok_or_else(|| failed("cannot tell the keyboard layout"))?;
+            print(&keymap.json().to_string());
+            Ok(())
+        }
+        ["notifications", "claim", pid] => {
+            let pid = pid.parse().map_err(|_| usage(format!("not a process id: {pid}")))?;
+            // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+            claim::claim(&connect()?, pid).map_err(failed)
         }
         ["system", "can-hibernate"] => {
             print(if system::can_hibernate() { "yes" } else { "no" });
@@ -314,8 +379,8 @@ fn command(args: &[String]) -> Result<()> {
 }
 
 fn notify_command(args: &[String]) -> Result<()> {
-    let request = notify::parse(args).map_err(usage)?;
-    if let Some(action) = notify::send(&request).map_err(|e| failed(format!("cannot notify: {e}")))? {
+    let (request, wait) = notify::parse(args).map_err(usage)?;
+    if let Some(action) = notify::send(&request, wait).map_err(|e| failed(format!("cannot notify: {e}")))? {
         print(&action);
     }
     Ok(())
@@ -388,7 +453,7 @@ fn quit() -> Result<()> {
 
 fn stop(conn: &Connection) -> Result<()> {
     Proxy::new(conn, BUS_NAME, "/", CORE_INTERFACE)?.call_method("Quit", &())?;
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !running(conn)? {
             return Ok(());
@@ -461,6 +526,11 @@ fn subscribe(conn: &Connection, path: &str, interface: &str, lease: Lease) -> Re
         }
         Lease::Session => {
             proxy.call_method("Subscribe", &(Session::from_env().vars(),))?;
+        }
+        Lease::Env(names) => {
+            let env: HashMap<&str, String> =
+                names.iter().filter_map(|k| Some((*k, std::env::var(k).ok().filter(|v| !v.is_empty())?))).collect();
+            proxy.call_method("Subscribe", &(env,))?;
         }
         Lease::Plain => {
             proxy.call_method("Subscribe", &())?;
@@ -672,6 +742,34 @@ fn watch_idle(marker: &str) -> Result<()> {
     Err(failed("lost the session bus"))
 }
 
+fn run_bluetooth_agent() -> Result<()> {
+    // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    let conn = connect()?;
+    start(&conn)?;
+    let owners = DBusProxy::new(&conn)?.receive_name_owner_changed_with_args(&[(0, BUS_NAME)])?;
+    let env: HashMap<String, String> =
+        BLUETOOTH_VARS.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    let subscribe = || -> Result<()> {
+        Proxy::new(&conn, BUS_NAME, BLUETOOTH_PATH, BLUETOOTH_INTERFACE)?.call_method("Subscribe", &(&env,))?;
+        Ok(())
+    };
+    subscribe()?;
+    for signal in owners {
+        let Ok(args) = signal.args() else { continue };
+        let outcome = if args.new_owner().is_some() {
+            subscribe()
+        } else {
+            sleep(RESTART_DELAY);
+            start(&conn)
+        };
+        if let Err(Error::Failed(message) | Error::Usage(message)) = outcome {
+            eprintln!("serpantinum-core: {message}");
+        }
+    }
+    Err(failed("lost the session bus"))
+}
+
 /// Holds the screen time lease for as long as this runs, taken again when the daemon restarts
 fn track_screentime() -> Result<()> {
     let conn = connect()?;
@@ -743,7 +841,13 @@ fn brightness(args: &[&str]) -> Result<()> {
         ["raise"] => proxy.call("Step", &(true,))?,
         ["lower"] => proxy.call("Step", &(false,))?,
         ["backend"] => {
-            print(&proxy.get_property::<String>("Backend")?);
+            let mut backend: String = proxy.get_property("Backend")?;
+            if backend == "none" {
+                // Whether a display answers DDC/CI is known only after asking it
+                proxy.call::<_, _, i32>("Get", &())?;
+                backend = proxy.get_property("Backend")?;
+            }
+            print(&backend);
             return Ok(());
         }
         _ => return Err(usage("brightness takes get, set PERCENT, raise, lower or backend")),
@@ -762,7 +866,66 @@ fn default_cache_dir() -> PathBuf {
     })
 }
 
+fn open_store() -> Result<Store> {
+    Store::open(&clipboard::store_path(&launcher::home())).map_err(failed)
+}
+
+fn clipboard_vars() -> BTreeMap<String, String> {
+    CLIPBOARD_VARS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok().filter(|v| !v.is_empty())?)))
+        .collect()
+}
+
+/// Serves the parts framed on stdin as the selection until something else is copied, printing
+/// "ready" once the compositor took them
+fn hold_clipboard() -> Result<()> {
+    let mut input = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).map_err(failed)?;
+    let parts = clipboard::decode_parts(&input).ok_or_else(|| failed("the parts to hold are garbled"))?;
+    clipboard::wayland::hold(&clipboard_vars(), parts, || print("ready")).map_err(failed)
+}
+
+/// The commands that read the history file themselves, so they need neither the daemon nor the
+/// shell
+fn clipboard_offline(args: &[&str]) -> Option<Result<()>> {
+    let outcome = match args {
+        ["hold"] => hold_clipboard(),
+        ["export"] => open_store().and_then(|store| {
+            for line in clipboard::export_lines(&store).map_err(failed)? {
+                print(&line);
+            }
+            Ok(())
+        }),
+        ["decode", rest @ ..] if rest.len() <= 1 => (|| {
+            let line = match rest.first() {
+                Some(line) => line.to_string(),
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(failed)?;
+                    line
+                }
+            };
+            let id = clipboard::line_id(&line).ok_or_else(|| failed(format!("not an entry: {}", line.trim())))?;
+            let (_, data) = clipboard::primary(&open_store()?, id)
+                .map_err(failed)?
+                .ok_or_else(|| failed(format!("there is no entry {id}")))?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&data).and_then(|()| out.flush()).map_err(failed)
+        })(),
+        ["export-db", path] => open_store().and_then(|store| {
+            let items = clipboard::cliphist_items(&store).map_err(failed)?;
+            clipboard::cliphist::export(std::path::Path::new(path), &items).map_err(failed)
+        }),
+        _ => return None,
+    };
+    Some(outcome)
+}
+
 fn clipboard(args: &[&str], cache_dir: Option<&str>) -> Result<()> {
+    if let Some(outcome) = clipboard_offline(args) {
+        return outcome;
+    }
     let cache = cache_dir.map(PathBuf::from).unwrap_or_else(default_cache_dir).to_string_lossy().into_owned();
     let number = |text: &str| text.parse::<u32>().map_err(|_| usage(format!("not a number: {text}")));
     let conn = connect()?;
@@ -780,10 +943,37 @@ fn clipboard(args: &[&str], cache_dir: Option<&str>) -> Result<()> {
                 Ok(())
             })
         }
+        ["text", id] => call("Text", &|proxy| {
+            let text: String = proxy.call("Text", &(*id,))?;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+            Ok(())
+        }),
+        ["copy", line] => {
+            let id = clipboard::line_id(line).ok_or_else(|| usage(format!("not an entry: {line}")))?;
+            let copied = std::cell::Cell::new(false);
+            let _ = call("Copy", &|proxy| {
+                copied.set(proxy.call("Copy", &(id.to_string(),))?);
+                Ok(())
+            });
+            if copied.get() {
+                return Ok(());
+            }
+            let mut store = open_store()?;
+            let parts = store.parts(id).map_err(failed)?;
+            if parts.is_empty() {
+                return Err(failed(format!("there is no entry {id}")));
+            }
+            clipboard::spawn_hold(&clipboard_vars(), &parts).map_err(failed)?;
+            store.touch(id, clipboard::wayland::now_ms()).map_err(failed)?;
+            Ok(())
+        }
         ["pin", id] => call("TogglePin", &|proxy| proxy.call("TogglePin", &(cache.as_str(), *id))),
         ["delete", id] => call("Delete", &|proxy| proxy.call("Delete", &(cache.as_str(), *id))),
         ["wipe"] => call("Wipe", &|proxy| proxy.call("Wipe", &(cache.as_str(),))),
-        _ => Err(usage("clipboard takes list OFFSET LIMIT, pin ID, delete ID or wipe")),
+        _ => Err(usage(
+            "clipboard takes list OFFSET LIMIT, text ID, copy ID, pin ID, delete ID, wipe, export, decode [ID] or export-db PATH",
+        )),
     }
 }
 

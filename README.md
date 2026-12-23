@@ -1,7 +1,7 @@
 # serpantinum-core
 
 A daemon that serves system state, compositor state, network state, brightness, idle inhibition,
-screen time and clipboard history to the
+screen time and the clipboard history it keeps to the
 [Serpantinum](https://github.com/ilyamiro/serpantinum) shell over D-Bus. The same binary is its
 command line client, which prints everything as JSON, so the shell reads it from one long-running
 process instead of running scripts on a timer. It works on any compositor and needs only a session
@@ -18,6 +18,7 @@ serpantinum-core watch locks                  # Caps Lock and Num Lock, now and 
 serpantinum-core watch compositor             # Sway, Niri, Mango or Umbriel workspaces, windows and layout
 serpantinum-core watch brightness             # brightness in percent and its backend
 serpantinum-core watch network                # connectivity, IPv4 addresses and Wi-Fi frequencies
+serpantinum-core bluetooth agent              # register a BlueZ pairing agent while running
 serpantinum-core brightness set 40            # also get, raise, lower and backend
 serpantinum-core watch idle "$XDG_RUNTIME_DIR/serpantinum/lock/locked"
 serpantinum-core screentime track             # count screen time while running
@@ -28,16 +29,26 @@ serpantinum-core monitors                     # outputs in use with their size a
 serpantinum-core wallpaper index ~/Pictures/Wallpapers "$XDG_CACHE_HOME/serpantinum/wallpaper"
 serpantinum-core presets list "$XDG_STATE_HOME/serpantinum/presets" "$XDG_STATE_HOME/serpantinum/widgets"
 serpantinum-core system can-hibernate
-serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries
+serpantinum-core watch clipboard              # keep the clipboard history while running
+serpantinum-core clipboard list 0 12          # the newest 12 clipboard entries, pinned ones first
+serpantinum-core clipboard text 42            # the whole text of an entry
+serpantinum-core clipboard copy 42            # make an entry the clipboard again
+serpantinum-core clipboard export             # the history as cliphist list prints it
+serpantinum-core clipboard decode 42          # an entry's data, as cliphist decode prints it
+serpantinum-core clipboard export-db ~/db     # the history as a new cliphist database
 serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
 serpantinum-core plugins install owner/repo@v1.2.0
 serpantinum-core notify --app Shot --action default=Open "Saved" "In ~/Pictures"
+serpantinum-core notifications claim 4242     # stop mako, dunst and the like so process 4242 can serve notifications
+serpantinum-core keymap                       # keyboard layouts, variants and options in use, as XKB codes
+serpantinum-core lyrics find --title "Numb" --artist "Linkin Park" --length 187
+serpantinum-core lyrics file ~/Music/song.lrc
 serpantinum-core quit
 ```
 
-`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `wallpaper`, `presets` and `plugins` starts
+`serpantinum-core --help` lists every command. Every command except `quit`, `notify`, `lyrics`, `wallpaper`, `presets` and `plugins` starts
 the daemon when it is not running, and `watch` starts it again if it goes away.
 
 Feeds cost nothing while nobody watches them: the daemon samples only while a client holds a lease,
@@ -69,15 +80,32 @@ the shell's settings is reached.
 `notify` sends a notification to whichever server owns `org.freedesktop.Notifications` on the
 session bus, with `--app`, `--icon` and `--urgency`. Each `--action NAME=LABEL` adds a button. With
 buttons it waits and prints the name of the one clicked, or exits printing nothing when the
-notification closes or the server leaves the bus. It sends what libnotify's `notify-send` sends for
+notification closes or the server leaves the bus. With `--no-wait` it returns as soon as the
+notification is shown and leaves the click to the server, which Serpantinum's notification server
+handles for actions named `open-folder:DIR` (DIR percent-encoded) and `open-settings:TAB`. It sends what libnotify's `notify-send` sends for
 the same options, icon in the `image-path` hint and app name `notify-send` unless given, which the
 tests check against `notify-send` itself.
+
+`lyrics find` searches NetEase and LRCLIB at once for the playing track's synced lyrics, from its
+`--title`, `--artist`, `--album` and MPRIS `--length`, and prints the lines as a JSON array of
+`{time, text, words}`, `words` holding `{time, endTime, text}` when the lyrics are timed word by
+word. Word-timed lyrics from either source, or line-timed lyrics from LRCLIB, are the answer as soon
+as they arrive; NetEase's line-timed lyrics answer when nothing else is found, and an empty array
+when nothing is. `lyrics file` reads a local LRC, enhanced LRC, YRC or
+word-timed JSON file into the same lines.
 
 `watch network` prints NetworkManager's connectivity (`full`, `limited`, `portal`, `none`, or
 `unknown` without NetworkManager) and, for every interface, its first IPv4 address and, when it is
 connected Wi-Fi, its frequency in MHz. Addresses and frequencies come from the kernel through
 rtnetlink and nl80211, so they work under iwd or systemd-networkd too, and their changes arrive as
 netlink events, so nothing is polled.
+
+`bluetooth agent` registers an `org.bluez.Agent1` pairing agent (`DisplayYesNo`) on the system bus
+as BlueZ's default agent while it runs, and unregisters it on exit. Confirmation, authorization and
+displayed passkey/PIN requests are shown as desktop notifications with Accept and Reject buttons
+(never auto-accepted, rejected when locked, timed out or dismissed), and the agent automatically
+re-registers whenever `org.bluez` starts or restarts. On GNOME and KDE desktops it skips
+registration so it does not displace the desktop's own agent.
 
 `wallpaper index` lists the images (JPEG, PNG, WebP, GIF, BMP) and videos in a folder with each
 image's average colour and colour bucket, and a poster frame of each video made with `ffmpeg`.
@@ -110,9 +138,40 @@ repository, which is cached under `--registry-cache` (default
 when it cannot be fetched. The first source to list an id wins, invalid entries are reported per
 source, and each plugin says whether it is installed.
 
-The clipboard commands read the history from [cliphist](https://github.com/sentriz/cliphist), which
-must be installed. Decoded images and pins are kept in `--cache-dir`, by default
-`$XDG_CACHE_HOME/serpantinum/clipboard`.
+The clipboard history is kept by the daemon while `watch clipboard` runs. It follows the clipboard of
+the compositor in the watcher's `WAYLAND_DISPLAY` over `ext-data-control-v1`, or
+`wlr-data-control-unstable-v1` where only that is offered, reading every new selection without
+blocking: a source gets 5 seconds and 64 MiB, and each type it sent whole is kept. Of a copy it keeps
+the text, the files (`text/uri-list` with file managers' copy or cut markers), the HTML and one
+image, and copying an entry back serves all of them under every name they answer to, from the
+daemon, which keeps serving it after the watcher leaves. Selections marked as a password manager's
+secret (`x-kde-passwordManagerHint`) and the primary selection are never read, and copies the
+daemon serves itself are not recorded again. A copy seen before moves up instead of repeating.
+
+When the daemon quits while it serves an entry, it first hands the entry to a
+`serpantinum-core clipboard hold` process of its own session, which serves it until something else
+is copied, so stopping or upgrading the daemon never empties the clipboard. `clipboard copy` starts
+such a holder itself when the daemon follows no clipboard.
+
+Recording needs only a `watch clipboard` running, so core works as a clipboard manager without the
+shell: start `serpantinum-core watch clipboard` with the compositor. `clipboard export`, `decode` and
+`export-db` read the history file themselves and need no daemon. `export` prints `cliphist list`
+lines and `decode` takes one, so pickers made for cliphist work, and `copy` takes one too, keeping
+every type of the entry:
+
+```sh
+serpantinum-core clipboard copy "$(serpantinum-core clipboard export | fuzzel --dmenu)"
+serpantinum-core clipboard export | fuzzel --dmenu | serpantinum-core clipboard decode | wl-copy
+```
+
+`export-db PATH` writes a cliphist database that cliphist 0.7 and later read, renumbered oldest
+first with the time and type of every entry, and never overwrites a file.
+
+The history is `$XDG_STATE_HOME/serpantinum/clipboard/history.sqlite`, readable by its owner only,
+with deleted entries overwritten in the file. It keeps the newest 750 unpinned entries, within 512 MiB.
+The first `clipboard list` imports cliphist's history once, reading its bbolt database directly, with
+the pins the shell kept for it. Images are written into `--cache-dir`, by default
+`$XDG_CACHE_HOME/serpantinum/clipboard`, for the shell to show.
 
 ## D-Bus
 
@@ -121,11 +180,12 @@ must be installed. Decoded images and pins are kept in `--cache-dir`, by default
 | `/`          | `org.serpantinum.Core`           | `Quit()`, `Version`                                                                                             |
 | `/sysinfo`   | `org.serpantinum.Core.SysInfo`   | `Subscribe(u interval_ms)`, `Unsubscribe()`, `Cpu`, `RamPercent`, `RamGb`, `Temp`, `NetRx`, `NetTx`, `DiskPercent`, `DiskUsedGb`, `DiskTotalGb`, `Samples` |
 | `/locks`     | `org.serpantinum.Core.Locks`     | `Subscribe(u interval_ms)`, `Unsubscribe()`, `CapsLock`, `NumLock`                                              |
-| `/clipboard` | `org.serpantinum.Core.Clipboard` | `List(s cache_dir, u offset, u limit) → s`, `TogglePin(s cache_dir, s id)`, `Delete(s cache_dir, s id)`, `Wipe(s cache_dir)` |
+| `/clipboard` | `org.serpantinum.Core.Clipboard` | `Subscribe(a{ss} env)`, `Unsubscribe()`, `List(s cache_dir, u offset, u limit) → s`, `Text(s id) → s`, `Copy(s id) → b`, `TogglePin(s cache_dir, s id)`, `Delete(s cache_dir, s id)`, `Wipe(s cache_dir)`, `Backend`, `Revision`, `Ready` |
 | `/compositor` | `org.serpantinum.Core.Compositor` | `Subscribe(a{ss} session)`, `Unsubscribe()`, `Name`, `Ready`, `Workspaces`, `Windows`, `Keyboard` (the last three JSON text) |
 | `/brightness` | `org.serpantinum.Core.Brightness` | `Subscribe()`, `Unsubscribe()`, `Get() → i`, `Set(u percent) → i`, `Step(b up) → i`, `Backend`, `Percent`, `Ready` |
 | `/idle` | `org.serpantinum.Core.Idle` | `Subscribe(s marker)`, `Unsubscribe()`, `SetSleepLock(b)`, `Inhibited`; signals `Sleep`, `Wake`, `Log(s)` |
 | `/network` | `org.serpantinum.Core.Network` | `Subscribe()`, `Unsubscribe()`, `Connectivity`, `Interfaces` (JSON text), `Ready` |
+| `/bluetooth` | `org.serpantinum.Core.Bluetooth` | `Subscribe(a{ss} env)`, `Unsubscribe()` |
 | `/screentime` | `org.serpantinum.Core.ScreenTime` | `Subscribe(a{ss} env)`, `Unsubscribe()` |
 | `/org/freedesktop/ScreenSaver`, `/ScreenSaver` | `org.freedesktop.ScreenSaver` | `Inhibit`, `UnInhibit`, `SimulateUserActivity`, `GetActive`, while `watch idle` runs |
 

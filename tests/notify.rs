@@ -236,6 +236,16 @@ fn prints_nothing_when_the_notification_closes() {
 }
 
 #[test]
+fn returns_at_once_with_actions_and_no_wait() {
+    let bus = need_bus!();
+    let (_server, received) = server(&bus, 1);
+    let output = finish(client(&bus, &["--no-wait", "--action", "open-folder:/tmp=Open folder", "Screenshot saved"]));
+    assert_eq!((output.status.success(), stdout(&output)), (true, ""));
+    let (_, n) = first_notification(&received);
+    assert_eq!(n.actions, ["open-folder:/tmp", "Open folder"]);
+}
+
+#[test]
 fn stops_waiting_when_the_server_leaves() {
     let bus = need_bus!();
     let (conn, received) = server(&bus, 1);
