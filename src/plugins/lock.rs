@@ -18,6 +18,8 @@ pub struct Entry {
     pub reference: Option<String>,
     pub commit: Option<String>,
     pub version: String,
+    /// Whether this is the commit the marketplace reviewed
+    pub approved: bool,
     pub installed_at: String,
     pub updated_at: String,
     /// Where an entry of an extra lock lives, when it is not in the plugins directory
@@ -34,6 +36,7 @@ impl Entry {
             reference: text("ref"),
             commit: text("commit"),
             version: text("version").unwrap_or_default(),
+            approved: value.get("approved").and_then(Json::as_bool).unwrap_or(false),
             installed_at: text("installedAt").unwrap_or_default(),
             updated_at: text("updatedAt").unwrap_or_default(),
             dir: text("dir").map(PathBuf::from),
@@ -48,6 +51,7 @@ impl Entry {
             "ref": self.reference,
             "commit": self.commit,
             "version": self.version,
+            "approved": self.approved,
             "installedAt": self.installed_at,
             "updatedAt": self.updated_at,
         })

@@ -27,6 +27,9 @@ const KNOWN_KEYS: &[&str] = &[
     "permissions",
     "contributes",
 ];
+const CONTRIBUTIONS: &[&str] = &["barModules", "widgets", "windows", "popups", "launcher", "quickActions", "menuItems"];
+const RESERVED_PREFIX: &str = "serpantinum.";
+const RESERVED_OWNER: &str = "ilyamiro";
 const FILE_EXTENSIONS: &[&str] = &[".qml", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp"];
 
 /// One thing wrong with a plugin, or worth a second look
@@ -68,6 +71,15 @@ impl Validation {
         map.insert("errors".to_owned(), issues(&self.errors));
         map.insert("warnings".to_owned(), issues(&self.warnings));
         Json::Object(map)
+    }
+
+    /// Refuses a reserved id of a plugin fetched from the GitHub repository `repo`, when it is not
+    /// the owner's
+    pub fn reserve(&mut self, repo: Option<&str>) {
+        let owned = repo.and_then(|r| r.split_once('/')).is_some_and(|(o, _)| o.eq_ignore_ascii_case(RESERVED_OWNER));
+        if !owned && self.id().is_some_and(|id| id.starts_with(RESERVED_PREFIX)) {
+            self.errors.push(Issue::new("id", format!("ids starting with {RESERVED_PREFIX} are reserved")));
+        }
     }
 
     /// The manifest's version, when it has one
@@ -186,6 +198,97 @@ fn check_fields(map: &Map<String, Json>, root: &Path, host: Option<&Version>, re
     }
     if let Some(contributes) = map.get("contributes") {
         check_contributed_files(root, "contributes", contributes, errors);
+        check_contributions(contributes, errors);
+    }
+}
+
+/// Checks the local ids of the known contributions and the settings. Unknown contributions are
+/// left to the shell
+fn check_contributions(contributes: &Json, errors: &mut Vec<Issue>) {
+    for kind in CONTRIBUTIONS {
+        let Some(Json::Array(items)) = contributes.get(kind) else { continue };
+        let mut seen = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let field = format!("contributes.{kind}[{index}]");
+            match item.get("id").and_then(Json::as_str) {
+                Some(id) if valid_local_id(id) && !seen.contains(&id) => seen.push(id),
+                Some(id) if valid_local_id(id) => errors.push(Issue::new(format!("{field}.id"), "is used twice")),
+                _ => errors.push(Issue::new(format!("{field}.id"), "must be lowercase letters, digits, _ or -")),
+            }
+            if *kind == "widgets"
+                && let Some(settings) = item.get("settings")
+            {
+                check_settings(&format!("{field}.settings"), settings, errors);
+            }
+        }
+    }
+    match contributes.get("settings") {
+        None => {}
+        Some(Json::String(path)) if path.ends_with(".qml") => {}
+        Some(settings @ Json::Array(_)) => check_settings("contributes.settings", settings, errors),
+        Some(_) => errors.push(Issue::new("contributes.settings", "must be a .qml file or an array")),
+    }
+}
+
+fn valid_local_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn valid_key(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_alphabetic()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn check_settings(field: &str, settings: &Json, errors: &mut Vec<Issue>) {
+    let Json::Array(items) = settings else {
+        errors.push(Issue::new(field, "must be an array"));
+        return;
+    };
+    let mut seen = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut fail = |name: &str, message: &str| {
+            errors.push(Issue::new(format!("{field}[{index}].{name}"), message));
+        };
+        match item.get("key").and_then(Json::as_str).filter(|key| valid_key(key)) {
+            Some(key) if !seen.contains(&key) => seen.push(key),
+            Some(_) => fail("key", "is used twice"),
+            None => fail("key", "must be a name of letters, digits and _ that starts with a letter"),
+        }
+        if !item.get("label").is_some_and(Json::is_string) {
+            fail("label", "must be a string");
+        }
+        let default = item.get("default");
+        let fits = match item.get("type").and_then(Json::as_str) {
+            Some("switch") => default.is_some_and(Json::is_boolean),
+            Some("text") => default.is_some_and(Json::is_string),
+            Some("number") => {
+                for bound in ["min", "max"] {
+                    if !item.get(bound).is_some_and(Json::is_number) {
+                        fail(bound, "must be a number");
+                    }
+                }
+                default.is_some_and(Json::is_number)
+            }
+            Some("select") => {
+                let options = item.get("options").and_then(Json::as_array).filter(|options| {
+                    !options.is_empty()
+                        && options.iter().all(|o| {
+                            o.get("value").is_some_and(|v| v.is_string() || v.is_number() || v.is_boolean())
+                                && o.get("label").is_some_and(Json::is_string)
+                        })
+                });
+                if options.is_none() {
+                    fail("options", "must be a non-empty array of objects with a value and a label");
+                }
+                options.is_none_or(|options| options.iter().any(|o| o.get("value") == default))
+            }
+            _ => {
+                fail("type", "must be switch, number, text or select");
+                true
+            }
+        };
+        if !fits {
+            fail("default", "must be a value of the setting's type");
+        }
     }
 }
 
@@ -243,7 +346,7 @@ fn check_contributed_files(root: &Path, field: &str, value: &Json, errors: &mut 
             }
         }
         Json::Object(map) => {
-            for (key, item) in map {
+            for (key, item) in map.iter().filter(|(key, item)| !(*key == "settings" && item.is_array())) {
                 check_contributed_files(root, &format!("{field}.{key}"), item, errors);
             }
         }
@@ -279,5 +382,22 @@ fn check_tree(root: &Path, errors: &mut Vec<Issue>) {
     }
     if total > MAX_TREE_BYTES {
         errors.push(Issue::new("dir", "is bigger than 50 MB"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_ids_belong_to_one_owner() {
+        for (repo, allowed) in
+            [(Some("ilyamiro/x"), true), (Some("IlyaMiro/x"), true), (Some("someone/x"), false), (None, false)]
+        {
+            let manifest = Some(json!({"id": "serpantinum.x"}));
+            let mut validation = Validation { manifest, errors: Vec::new(), warnings: Vec::new() };
+            validation.reserve(repo);
+            assert_eq!(validation.ok(), allowed, "{repo:?}");
+        }
     }
 }

@@ -6,6 +6,7 @@ mod clipboard;
 mod compositor;
 mod dbus;
 mod history;
+mod http;
 mod idle;
 mod keymap;
 mod launcher;

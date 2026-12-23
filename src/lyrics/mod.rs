@@ -8,14 +8,14 @@
 mod matching;
 mod parse;
 
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value as Json;
 use ureq::Agent;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
+use crate::http;
 pub use matching::Track;
 use matching::{best_lrclib, best_netease, lrclib_queries, num_or_zero, str_or, truthy};
 use parse::{Line, parse_lrc, parse_word_level};
@@ -113,20 +113,9 @@ fn encode(s: &str) -> String {
     out
 }
 
-/// HTTPS with Mozilla's roots, proxies from the environment, and connections kept for reuse
-#[expect(deprecated, reason = "ring lacks post-quantum key exchange, which public lyrics do not need")]
+/// The shared HTTPS client, keeping connections for reuse
 fn agent() -> Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
-    Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(REQUEST_SECONDS)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    http::config(Duration::from_secs(REQUEST_SECONDS)).build().into()
 }
 
 /// The JSON a GET answers with status 200, or None

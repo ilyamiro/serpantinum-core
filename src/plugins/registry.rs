@@ -1,180 +1,280 @@
-//! The plugin registries: JSON indexes of plugins, local or kept in git repositories, merged into
-//! one list. Git registries are cached and fetched again after six hours.
+//! The marketplace registry: one JSON index of reviewed plugins, each at the commit that was
+//! reviewed, and of revoked ones. It is read from an https URL or a file and cached; the cached
+//! copy is used when it cannot be fetched.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value as Json, json};
-use sha2::{Digest, Sha256};
 
+use super::Context;
 use super::lock::{self, Lock};
 use super::manifest::valid_id;
-use super::source::Source;
-use super::{Context, git};
+use super::source::{Source, is_commit, normalized};
+use crate::http;
 
 const FILE: &str = "registry.json";
 const STAMP: &str = "fetched_at";
+const SOURCE: &str = "source";
+const REVOKED: &str = "revoked.json";
 const MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+const MAX_BYTES: u64 = 5 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(15);
 
-struct Loaded {
-    entries: Vec<Json>,
-    invalid: Vec<Json>,
-    fetched_at: Option<String>,
-    stale: bool,
-    error: Option<String>,
+/// One reviewed plugin
+#[derive(Clone)]
+pub struct Listing {
+    pub id: String,
+    pub url: String,
+    pub repo: String,
+    pub commit: String,
+    pub version: String,
+    /// The entry as the registry has it
+    pub json: Json,
 }
 
-/// Merges the registries in priority order and marks the plugins that are installed
-pub fn run(cx: &Context, sources: &[String], refresh: bool) -> Result<Json, String> {
-    let installed = installed(cx)?;
-    let (mut plugins, mut reports): (Vec<Json>, Vec<Json>) = (Vec::new(), Vec::new());
-    for source in sources {
-        let (loaded, ok) = match load(cx, source, refresh) {
-            Ok(loaded) => (loaded, true),
-            Err(error) => {
-                let loaded =
-                    Loaded { entries: vec![], invalid: vec![], fetched_at: None, stale: false, error: Some(error) };
-                (loaded, false)
-            }
-        };
-        reports.push(json!({
-            "source": source,
-            "ok": ok,
-            "error": loaded.error,
-            "fetchedAt": loaded.fetched_at,
-            "stale": loaded.stale,
-            "count": loaded.entries.len(),
-            "invalid": loaded.invalid,
-        }));
-        for mut entry in loaded.entries {
-            let id = entry["id"].as_str().unwrap_or_default().to_owned();
-            if plugins.iter().any(|p| p["id"] == id.as_str()) {
-                continue;
-            }
-            let Some(map) = entry.as_object_mut() else { continue };
-            map.insert("registry".to_owned(), json!(source));
-            map.insert(
-                "installed".to_owned(),
-                installed.iter().find(|(name, _)| *name == id).map_or(Json::Null, |(_, v)| v.clone()),
-            );
-            plugins.push(entry);
+#[derive(Default)]
+struct Index {
+    plugins: Vec<Listing>,
+    revoked: Vec<Json>,
+    invalid: Vec<Json>,
+}
+
+/// The registry as it could be loaded
+#[derive(Default)]
+pub struct Registry {
+    index: Option<Index>,
+    pub error: Option<String>,
+    stale: bool,
+    fetched_at: Option<String>,
+}
+
+impl Registry {
+    /// Whether there is a registry, fresh or cached
+    pub fn ok(&self) -> bool {
+        self.index.is_some()
+    }
+
+    fn plugins(&self) -> &[Listing] {
+        self.index.as_ref().map_or(&[], |index| &index.plugins)
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&Listing> {
+        self.plugins().iter().find(|l| l.id == id)
+    }
+
+    /// The listings of the repository at `url`
+    pub fn by_repo(&self, url: &str) -> impl Iterator<Item = &Listing> {
+        let url = normalized(url);
+        self.plugins().iter().filter(move |l| normalized(&l.url) == url)
+    }
+
+    /// The revoked list, from the cache when no registry could be loaded
+    pub fn revoked(&self, cx: &Context) -> Vec<Json> {
+        match &self.index {
+            Some(index) => index.revoked.clone(),
+            None => cached_revoked(cx),
         }
     }
-    Ok(json!({"plugins": plugins, "sources": reports}))
+}
+
+/// The revoked list the last loaded registry had, without fetching
+pub fn cached_revoked(cx: &Context) -> Vec<Json> {
+    fs::read_to_string(cx.registry_cache.join(REVOKED))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Why `id` at `commit` is revoked, if it is
+pub fn revocation(revoked: &[Json], id: &str, commit: Option<&str>) -> Option<String> {
+    revoked
+        .iter()
+        .find(|r| r["id"] == id && r["commit"].as_str().is_none_or(|c| Some(c) == commit))
+        .map(|r| r["reason"].as_str().unwrap_or_default().to_owned())
+}
+
+/// Prints the registry with the plugins that are installed marked
+pub fn run(cx: &Context) -> Result<Json, String> {
+    let installed = installed(cx)?;
+    let registry = load(cx);
+    let ok = registry.ok();
+    let index = registry.index.unwrap_or_default();
+    let plugins: Vec<Json> = index
+        .plugins
+        .into_iter()
+        .map(|mut listing| {
+            let found = installed.iter().find(|(name, _)| *name == listing.id);
+            if let Some(map) = listing.json.as_object_mut() {
+                map.insert("installed".to_owned(), found.map_or(Json::Null, |(_, v)| v.clone()));
+            }
+            listing.json
+        })
+        .collect();
+    Ok(json!({
+        "plugins": plugins,
+        "revoked": index.revoked,
+        "ok": ok,
+        "error": registry.error,
+        "stale": registry.stale,
+        "fetchedAt": registry.fetched_at,
+        "invalid": index.invalid,
+    }))
 }
 
 fn installed(cx: &Context) -> Result<Vec<(String, Json)>, String> {
+    let describe = |e: &lock::Entry, source: &str| json!({"commit": e.commit, "version": e.version, "source": source, "approved": e.approved});
     let mut found: Vec<(String, Json)> = Lock::load(&cx.lock)?
         .plugins
         .into_iter()
-        .map(|(id, e)| (id, json!({"commit": e.commit, "version": e.version, "source": e.source})))
+        .map(|(id, e)| {
+            let value = describe(&e, &e.source);
+            (id, value)
+        })
         .collect();
     if let Some(extra) = &cx.extra_lock {
         for (id, e) in Lock::load(extra)?.plugins {
             if !found.iter().any(|(name, _)| *name == id) {
-                found.push((id, json!({"commit": e.commit, "version": e.version, "source": "nix"})));
+                found.push((id, describe(&e, "nix")));
             }
         }
     }
     Ok(found)
 }
 
-fn is_local(source: &str) -> bool {
-    source.starts_with('/') || source.starts_with("./") || source.starts_with("../")
-}
-
-fn load(cx: &Context, source: &str, refresh: bool) -> Result<Loaded, String> {
-    if is_local(source) {
-        let text = fs::read_to_string(source).map_err(|e| format!("cannot read {source}: {e}"))?;
-        let (entries, invalid) = parse(&text).map_err(|e| format!("{source}: {e}"))?;
-        return Ok(Loaded { entries, invalid, fetched_at: None, stale: false, error: None });
-    }
-    let git_source = Source::parse(source, cx.any_host)?;
-    let dir = cx.registry_cache.join(format!("{:x}", Sha256::digest(source.as_bytes())));
-    let cached = read_cache(&dir);
-    let fresh = cached.as_ref().is_some_and(|(_, _, age)| !refresh && *age < MAX_AGE);
-    let (text, fetched_at, stale, error) = match cached {
-        Some((text, stamp, _)) if fresh => (text, stamp, false, None),
-        cached => match fetch(&git_source, &dir) {
-            Ok((text, stamp)) => (text, stamp, false, None),
-            Err(e) => match cached {
-                Some((text, stamp, _)) => (text, stamp, true, Some(e)),
-                None => return Err(e),
+/// Loads the registry, from the cache while it is fresh, and records its revoked list
+pub fn load(cx: &Context) -> Registry {
+    let cached = read_cache(cx);
+    let local = cx.registry.starts_with('/');
+    let fresh = !local && !cx.refresh && cached.as_ref().is_some_and(|(_, _, age)| *age < MAX_AGE);
+    let registry = match cached {
+        Some((index, stamp, _)) if fresh => {
+            Registry { index: Some(index), error: None, stale: false, fetched_at: Some(stamp) }
+        }
+        cached => match fetch(cx).and_then(|text| Ok((parse(&text, cx.any_host)?, text))) {
+            Ok((index, text)) => {
+                let stamp = lock::now();
+                write_cache(cx, &text, &stamp);
+                Registry { index: Some(index), error: None, stale: false, fetched_at: Some(stamp) }
+            }
+            Err(error) => match cached {
+                Some((index, stamp, _)) => {
+                    Registry { index: Some(index), error: Some(error), stale: true, fetched_at: Some(stamp) }
+                }
+                None => Registry { error: Some(error), ..Registry::default() },
             },
         },
     };
-    let (entries, invalid) = parse(&text).map_err(|e| format!("{source}: {e}"))?;
-    Ok(Loaded { entries, invalid, fetched_at: Some(fetched_at), stale, error })
+    if let Some(index) = &registry.index {
+        write_atomic(&cx.registry_cache, REVOKED, &Json::Array(index.revoked.clone()).to_string());
+    }
+    registry
 }
 
-fn read_cache(dir: &Path) -> Option<(String, String, Duration)> {
-    let text = fs::read_to_string(dir.join(FILE)).ok()?;
+fn read_cache(cx: &Context) -> Option<(Index, String, Duration)> {
+    let dir = &cx.registry_cache;
+    if fs::read_to_string(dir.join(SOURCE)).ok()? != cx.registry {
+        return None;
+    }
+    let index = parse(&fs::read_to_string(dir.join(FILE)).ok()?, cx.any_host).ok()?;
     let stamp = dir.join(STAMP);
     let age = fs::metadata(&stamp).ok()?.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok())?;
-    Some((text, fs::read_to_string(&stamp).ok()?.trim().to_owned(), age))
+    Some((index, fs::read_to_string(&stamp).ok()?.trim().to_owned(), age))
 }
 
-fn fetch(source: &Source, dir: &Path) -> Result<(String, String), String> {
-    let work = dir.join(".work");
-    let cannot = |e: std::io::Error| format!("cannot write {}: {e}", dir.display());
-    let result = git::fetch(source, &work).and_then(|fetched| {
-        fs::read_to_string(fetched.dir.join(FILE)).map_err(|e| format!("the repository has no {FILE}: {e}"))
-    });
-    let _ = fs::remove_dir_all(&work);
-    let text = result?;
-    parse(&text)?;
-    let stamp = lock::now();
-    fs::create_dir_all(dir).map_err(cannot)?;
-    let tmp: PathBuf = dir.join(".registry.json.tmp");
-    fs::write(&tmp, &text).map_err(cannot)?;
-    fs::rename(&tmp, dir.join(FILE)).map_err(cannot)?;
-    fs::write(dir.join(STAMP), &stamp).map_err(cannot)?;
-    Ok((text, stamp))
+fn write_cache(cx: &Context, text: &str, stamp: &str) {
+    let dir = &cx.registry_cache;
+    let _ = fs::remove_file(dir.join(SOURCE));
+    if write_atomic(dir, FILE, text) && write_atomic(dir, STAMP, stamp) {
+        write_atomic(dir, SOURCE, &cx.registry);
+    }
 }
 
-fn parse(text: &str) -> Result<(Vec<Json>, Vec<Json>), String> {
-    let value: Json = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
-    let Some(Json::Array(items)) = value.get("plugins") else { return Err("has no plugins array".to_owned()) };
-    let (mut entries, mut invalid) = (Vec::new(), Vec::new());
-    for (index, item) in items.iter().enumerate() {
-        match check(item) {
-            Ok(()) => entries.push(item.clone()),
-            Err(message) => invalid.push(json!({"index": index, "message": message})),
+fn write_atomic(dir: &Path, name: &str, text: &str) -> bool {
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    fs::create_dir_all(dir).is_ok() && fs::write(&tmp, text).is_ok() && fs::rename(&tmp, dir.join(name)).is_ok()
+}
+
+fn loopback(url: &str) -> bool {
+    url.strip_prefix("http://").is_some_and(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        matches!(host, "127.0.0.1" | "localhost") && port.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn fetch(cx: &Context) -> Result<String, String> {
+    let source = cx.registry.as_str();
+    let cannot = |e: &dyn std::fmt::Display| format!("cannot read {source}: {e}");
+    if source.starts_with('/') {
+        return fs::read_to_string(source).map_err(|e| cannot(&e));
+    }
+    let https = source.starts_with("https://");
+    if !https && !(cx.any_host && loopback(source)) {
+        return Err(format!("the registry must be an https URL or an absolute path: {source}"));
+    }
+    let agent: ureq::Agent = http::config(TIMEOUT).https_only(https).build().into();
+    let mut response = agent.get(source).call().map_err(|e| cannot(&e))?;
+    if response.status() != 200 {
+        return Err(cannot(&response.status()));
+    }
+    response.body_mut().with_config().limit(MAX_BYTES).read_to_string().map_err(|e| cannot(&e))
+}
+
+fn parse(text: &str, any_host: bool) -> Result<Index, String> {
+    let value: Json = serde_json::from_str(text).map_err(|e| format!("invalid registry JSON: {e}"))?;
+    if value.get("schema").and_then(Json::as_u64) != Some(1) {
+        return Err("the registry schema is not 1".to_owned());
+    }
+    let Some(Json::Array(items)) = value.get("plugins") else {
+        return Err("the registry has no plugins array".to_owned());
+    };
+    let mut index = Index::default();
+    for (position, item) in items.iter().enumerate() {
+        match check(item, any_host) {
+            Ok(listing) if index.plugins.iter().all(|l| l.id != listing.id) => index.plugins.push(listing),
+            Ok(_) => index.invalid.push(json!({"index": position, "message": "id is listed twice"})),
+            Err(message) => index.invalid.push(json!({"index": position, "message": message})),
         }
     }
-    Ok((entries, invalid))
+    if let Some(Json::Array(revoked)) = value.get("revoked") {
+        index.revoked = revoked.iter().filter(|r| r["id"].is_string()).cloned().collect();
+    }
+    Ok(index)
 }
 
-fn check(item: &Json) -> Result<(), String> {
+fn check(item: &Json, any_host: bool) -> Result<Listing, String> {
     let map: &Map<String, Json> = item.as_object().ok_or("is not an object")?;
-    if !map.get("id").and_then(Json::as_str).is_some_and(valid_id) {
-        return Err("id is not a plugin id".to_owned());
-    }
-    let repo = map.get("repo").and_then(Json::as_str).ok_or("repo must be a string")?;
-    let repo_ok = if repo.starts_with("https://") {
-        repo.len() > 8 && !repo.contains(char::is_whitespace)
-    } else {
-        Source::parse(repo, false).is_ok_and(|s| s.kind == "github" && s.reference.is_none())
-    };
-    if !repo_ok {
-        return Err("repo must be owner/repo or an https URL".to_owned());
-    }
-    if !map.get("name").and_then(Json::as_str).is_some_and(|n| !n.trim().is_empty()) {
-        return Err("name must be a non-empty string".to_owned());
-    }
-    for key in ["description", "icon", "homepage", "screenshot", "version"] {
+    let text = |key: &str| map.get(key).and_then(Json::as_str).filter(|v| !v.trim().is_empty());
+    let id = text("id").filter(|id| valid_id(id)).ok_or("id is not a plugin id")?;
+    let repo = text("repo").ok_or("repo must be a string")?;
+    let file = any_host && repo.starts_with("file://");
+    let source = Source::parse(repo, file)
+        .ok()
+        .filter(|s| s.reference.is_none() && (file || !repo.contains("://")))
+        .ok_or("repo must be owner/repo")?;
+    let commit = text("commit")
+        .filter(|c| is_commit(c) && !c.bytes().any(|b| b.is_ascii_uppercase()))
+        .ok_or("commit must be 40 lowercase hex digits")?;
+    let version = text("version").ok_or("version must be a non-empty string")?;
+    text("name").ok_or("name must be a non-empty string")?;
+    for key in ["description", "icon", "homepage", "screenshot", "license", "serpantinum"] {
         if map.get(key).is_some_and(|v| !v.is_string()) {
             return Err(format!("{key} must be a string"));
         }
     }
-    if map.get("ref").is_some_and(|v| !v.is_string() && !v.is_null()) {
-        return Err("ref must be a string or null".to_owned());
-    }
-    for key in ["authors", "tags", "permissions"] {
+    for key in ["authors", "tags", "permissions", "contributes"] {
         if map.get(key).is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Json::is_string))) {
             return Err(format!("{key} must be an array of strings"));
         }
     }
-    Ok(())
+    Ok(Listing {
+        id: id.to_owned(),
+        url: source.url,
+        repo: repo.to_owned(),
+        commit: commit.to_owned(),
+        version: version.to_owned(),
+        json: item.clone(),
+    })
 }

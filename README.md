@@ -39,7 +39,7 @@ serpantinum-core clipboard export-db ~/db     # the history as a new cliphist da
 serpantinum-core clipboard pin 42
 serpantinum-core clipboard delete 42
 serpantinum-core clipboard wipe
-serpantinum-core plugins install owner/repo@v1.2.0
+serpantinum-core plugins install someone.pomodoro
 serpantinum-core notify --app Shot --action default=Open "Saved" "In ~/Pictures"
 serpantinum-core notifications claim 4242     # stop mako, dunst and the like so process 4242 can serve notifications
 serpantinum-core keymap                       # keyboard layouts, variants and options in use, as XKB codes
@@ -121,22 +121,23 @@ screenshots the old file used and the new one does not. `widgets` replaces the w
 `PRESET_PATH` with the JSON and prints nothing, `delete` removes a preset and its screenshots, and
 `list` only lists. Files are written through a temporary file and a rename.
 
-`plugins` is the shell's plugin package manager. `install owner/repo[@REF]` clones the repository
-with `git` (no hooks, no submodules, a 120 second limit) into the staging directory, checks its
-`serpantinum-plugin.json` and the files it points to, and moves it to `<plugins-dir>/<id>`.
-`inspect` does the fetch and the checks without installing, `update` follows the branch or tag the
-plugin was installed from, `link` points the plugins directory at a folder being developed, and
-`validate` checks a folder. What came from where is recorded in the lock file. Every command prints
-one JSON object, and the directories default to `$XDG_DATA_HOME/serpantinum/plugins`,
+`plugins` is the shell's plugin package manager. `install ID` or `install owner/repo[@REF]` clones
+the repository with `git` (no hooks, no submodules, a 120 second limit) into the staging directory,
+checks its `serpantinum-plugin.json` and the files it points to, and moves it to
+`<plugins-dir>/<id>`. `inspect` does the fetch and the checks without installing, `update` moves to
+the reviewed commit or, for a named unchecked plugin, follows the branch or tag it was installed
+from, `link` points the plugins directory at a folder being developed, and `validate` checks a
+folder. What came from where is recorded in the lock file. Every command prints one JSON object, and
+the directories default to `$XDG_DATA_HOME/serpantinum/plugins`,
 `$XDG_STATE_HOME/serpantinum/plugins.lock.json` and the like. URLs other than GitHub's need
 `--allow-any-host`.
 
-`plugins registry --registry SOURCE ...` merges plugin indexes (`registry.json`, a `plugins` array
-of entries with an `id`, a `repo` and a `name`) into one list. A source is a local file or a git
-repository, which is cached under `--registry-cache` (default
-`$XDG_CACHE_HOME/serpantinum/plugin-registries`) for 6 hours or until `--refresh`, and used stale
-when it cannot be fetched. The first source to list an id wins, invalid entries are reported per
-source, and each plugin says whether it is installed.
+The marketplace is one registry, `registry.json`, that lists reviewed plugins with the commit that
+was reviewed and revokes bad ones. Only that exact commit counts as approved: everything else is
+unchecked, and revoked plugins are refused. `plugins registry` prints it. It comes from an https URL
+or a file (`--registry` or `SERPANTINUM_PLUGIN_REGISTRY`), is cached under `--registry-cache`
+(default `$XDG_CACHE_HOME/serpantinum/plugin-registries`) for 6 hours or until `--refresh`, and is
+used stale when it cannot be fetched.
 
 The clipboard history is kept by the daemon while `watch clipboard` runs. It follows the clipboard of
 the compositor in the watcher's `WAYLAND_DISPLAY` over `ext-data-control-v1`, or

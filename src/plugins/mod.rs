@@ -21,12 +21,12 @@ pub enum Command {
     List,
     Validate(PathBuf),
     Inspect(String),
-    Install { source: String, force: bool },
-    Update { ids: Vec<String>, check: bool },
+    Install { target: String, commit: Option<String>, force: bool },
+    Update { ids: Vec<String>, commit: Option<String>, check: bool, approved: bool },
     Remove { id: String, purge: bool },
     Link { dir: PathBuf, force: bool },
     Unlink(String),
-    Registry { sources: Vec<String>, refresh: bool },
+    Registry,
 }
 
 /// The directories and settings every command works with
@@ -37,6 +37,8 @@ pub struct Context {
     data: PathBuf,
     cache: PathBuf,
     registry_cache: PathBuf,
+    registry: String,
+    refresh: bool,
     version: Option<Version>,
     extra_lock: Option<PathBuf>,
     any_host: bool,
@@ -64,8 +66,12 @@ const VALUE_OPTIONS: &[&str] = &[
     "extra-lock",
     "registry",
     "registry-cache",
+    "commit",
 ];
-const FLAGS: &[&str] = &["force", "check", "purge", "allow-any-host", "refresh"];
+const REGISTRY_VARIABLE: &str = "SERPANTINUM_PLUGIN_REGISTRY";
+const REGISTRY: &str = "https://raw.githubusercontent.com/ilyamiro/serpantinum-plugins/HEAD/registry.json";
+
+const FLAGS: &[&str] = &["force", "check", "purge", "allow-any-host", "refresh", "approved"];
 
 /// Reads the arguments after `plugins`: options with values and flags in any position, and the
 /// command with its operands
@@ -103,24 +109,42 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         data: path("data-dir", "XDG_DATA_HOME", ".local/share", "serpantinum/plugin-data")?,
         cache: path("cache-dir", "XDG_CACHE_HOME", ".cache", "serpantinum/plugins")?,
         registry_cache: path("registry-cache", "XDG_CACHE_HOME", ".cache", "serpantinum/plugin-registries")?,
+        registry: value("registry")
+            .map(str::to_owned)
+            .or_else(|| env::var(REGISTRY_VARIABLE).ok().filter(|source| !source.is_empty()))
+            .unwrap_or_else(|| REGISTRY.to_owned()),
+        refresh: flags.contains("refresh"),
         version,
         extra_lock: value("extra-lock").map(PathBuf::from),
         any_host: flags.contains("allow-any-host"),
     };
     let (force, check, purge) = (flags.contains("force"), flags.contains("check"), flags.contains("purge"));
+    let commit = value("commit")
+        .map(|c| match source::is_commit(c) {
+            true => Ok(c.to_ascii_lowercase()),
+            false => Err("--commit needs a full commit hash".to_owned()),
+        })
+        .transpose()?;
     let command = match positional.as_slice() {
         ["list"] => Command::List,
         ["validate", dir] => Command::Validate(PathBuf::from(dir)),
-        ["inspect", source] => Command::Inspect((*source).to_owned()),
-        ["install", source] => Command::Install { source: (*source).to_owned(), force },
-        ["update", ids @ ..] => Command::Update { ids: ids.iter().map(|id| (*id).to_owned()).collect(), check },
+        ["inspect", target] => Command::Inspect((*target).to_owned()),
+        ["install", target] => Command::Install { target: (*target).to_owned(), commit, force },
+        ["update", ids @ ..] => {
+            if commit.is_some() && (check || ids.len() != 1) {
+                return Err("update --commit needs one plugin id and no --check".to_owned());
+            }
+            Command::Update {
+                ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+                commit,
+                check,
+                approved: flags.contains("approved"),
+            }
+        }
         ["remove", id] => Command::Remove { id: (*id).to_owned(), purge },
         ["link", dir] => Command::Link { dir: PathBuf::from(dir), force },
         ["unlink", id] => Command::Unlink((*id).to_owned()),
-        ["registry"] => Command::Registry {
-            sources: values.iter().filter(|(n, _)| *n == "registry").map(|(_, v)| (*v).to_owned()).collect(),
-            refresh: flags.contains("refresh"),
-        },
+        ["registry"] => Command::Registry,
         [] => return Err("plugins needs a command".to_owned()),
         other => return Err(format!("unknown plugins command: {}", other.join(" "))),
     };

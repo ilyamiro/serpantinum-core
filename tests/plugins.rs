@@ -1,10 +1,15 @@
-//! `plugins` against temporary directories and local bare git repositories. The commands need no
-//! daemon, bus or network: sources are `file://` URLs, accepted with `--allow-any-host`.
+//! `plugins` against temporary directories, local bare git repositories and registry files. The
+//! commands need no daemon, bus or network: sources are `file://` URLs, accepted with
+//! `--allow-any-host`, and the only HTTP server is one of the test on this computer.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -80,7 +85,11 @@ impl Env {
             .args(args)
             .args(["--plugins-dir", &path("plugins"), "--lock", &path("state/plugins.lock.json")])
             .args(["--staging-dir", &path("staging"), "--data-dir", &path("data"), "--cache-dir", &path("cache")])
+            .args(["--registry-cache", &path("registries")])
             .arg("--allow-any-host")
+            .env("SERPANTINUM_PLUGIN_REGISTRY", self.path("registry.json"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
             .env("HOME", self.root.path())
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")
@@ -103,6 +112,16 @@ impl Env {
         let output = self.run(args);
         assert_eq!(output.status.code(), Some(1), "{args:?} should fail");
         String::from_utf8(output.stderr).unwrap()
+    }
+
+    /// Writes the registry the commands read by default
+    fn registry(&self, plugins: Value, revoked: Value) {
+        let registry = json!({"schema": 1, "plugins": plugins, "revoked": revoked});
+        fs::write(self.path("registry.json"), registry.to_string()).unwrap();
+    }
+
+    fn list_at(&self, repo: &Repo, commit: &str, version: &str) {
+        self.registry(json!([listing(ID, &repo.url(), commit, version)]), json!([]));
     }
 
     fn repo(&self, name: &str) -> Repo {
@@ -151,13 +170,6 @@ impl Repo {
         git(&self.work, &["commit", "--quiet", "-m", "x"]);
         git(&self.work, &["push", "--quiet", "origin", "main"]);
         git(&self.work, &["rev-parse", "HEAD"])
-    }
-
-    fn publish_registry(&self, registry: &Value) {
-        fs::write(self.work.join("registry.json"), registry.to_string()).unwrap();
-        git(&self.work, &["add", "-A"]);
-        git(&self.work, &["commit", "--quiet", "-m", "x"]);
-        git(&self.work, &["push", "--quiet", "origin", "main"]);
     }
 
     fn version(&self, version: &'static str) -> String {
@@ -485,10 +497,11 @@ fn update_check_reports_a_new_commit() {
     let repo = env.repo("sample");
     let first = repo.version("1.0.0");
     env.ok(&["install", &format!("{}@main", repo.url())]);
-    assert_eq!(env.ok(&["update", "--check"]), json!({"updates": []}));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
     let second = repo.version("1.1.0");
     let out = env.ok(&["update", "--check"]);
-    assert_eq!(out, json!({"updates": [{"id": ID, "ref": "main", "current": first, "latest": second}]}));
+    let update = json!({"id": ID, "current": first, "latest": second, "approved": false, "version": null});
+    assert_eq!(out, json!({"updates": [update], "failed": []}));
     assert_eq!(env.ok(&["update", "--check", ID]), out);
     assert!(env.fails(&["update", "--check", "other.id"]).contains("not installed"));
 }
@@ -499,9 +512,10 @@ fn update_installs_the_new_commit() {
     let repo = env.repo("sample");
     repo.version("1.0.0");
     let installed = env.ok(&["install", &format!("{}@main", repo.url())]);
-    assert_eq!(env.ok(&["update"]), json!({"updated": [], "failed": []}));
+    assert_eq!(env.ok(&["update", ID]), json!({"updated": [], "failed": []}));
     let second = repo.version("1.1.0");
-    let out = env.ok(&["update"]);
+    assert_eq!(env.ok(&["update"]), json!({"updated": [], "failed": []}));
+    let out = env.ok(&["update", ID]);
     let entry = &out["updated"][0];
     assert_eq!(out["failed"], json!([]));
     assert_eq!(
@@ -511,7 +525,7 @@ fn update_installs_the_new_commit() {
     assert_eq!(entry["installedAt"], installed["installed"]["installedAt"]);
     assert_eq!(read_manifest(&env.plugin_dir().join(ID))["version"], "1.1.0");
     assert_eq!(env.lock()["plugins"][ID]["commit"], second);
-    assert_eq!(env.ok(&["update", "--check"]), json!({"updates": []}));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
 }
 
 #[test]
@@ -528,11 +542,11 @@ fn update_by_id_and_failures() {
     assert_eq!(read_manifest(&env.plugin_dir().join(ID))["id"], ID);
 
     repo.publish(|m| m["api"] = json!(0));
-    assert!(env.ok(&["update"])["failed"][0]["error"].as_str().unwrap().contains("validation failed"));
+    assert!(env.ok(&["update", ID])["failed"][0]["error"].as_str().unwrap().contains("validation failed"));
 
     fs::rename(&repo.bare, env.path("moved.git")).unwrap();
-    assert_eq!(env.ok(&["update"])["failed"][0]["id"], ID);
-    assert!(env.fails(&["update", "--check"]).contains(ID));
+    assert_eq!(env.ok(&["update", ID])["failed"][0]["id"], ID);
+    assert_eq!(env.ok(&["update", "--check"])["failed"][0]["id"], ID);
 }
 
 #[test]
@@ -542,16 +556,16 @@ fn commit_pinned_and_linked_plugins_are_not_updated() {
     let first = repo.version("1.0.0");
     env.ok(&["install", &format!("{}@{first}", repo.url())]);
     repo.version("1.1.0");
-    assert_eq!(env.ok(&["update", "--check"]), json!({"updates": []}));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
     assert_eq!(env.ok(&["update"]), json!({"updated": [], "failed": []}));
     let out = env.ok(&["update", ID]);
     assert_eq!(out["failed"][0]["id"], ID);
-    assert_eq!(env.ok(&["update", "--check", ID]), json!({"updates": []}));
+    assert_eq!(env.ok(&["update", "--check", ID]), none_to_update());
 
     let env = Env::new();
     let dev = env.copy_of_fixture("dev");
     env.ok(&["link", dev.to_str().unwrap()]);
-    assert_eq!(env.ok(&["update", "--check"]), json!({"updates": []}));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
     assert_eq!(env.ok(&["update"]), json!({"updated": [], "failed": []}));
 }
 
@@ -671,7 +685,7 @@ fn sources_are_restricted() {
     let env = Env::new();
     let run = |source: &str, any_host: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_serpantinum-core"));
-        command.args(["plugins", "inspect", source]);
+        command.args(["plugins", "inspect", source]).env("HOME", env.root.path());
         for (flag, name) in
             [("--plugins-dir", "p"), ("--lock", "l"), ("--staging-dir", "s"), ("--data-dir", "d"), ("--cache-dir", "c")]
         {
@@ -709,9 +723,19 @@ fn sources_are_restricted() {
 #[test]
 fn usage_errors_exit_with_2() {
     let env = Env::new();
-    for args in
-        [&[][..], &["bogus"], &["install"], &["install", "a/b", "c/d"], &["remove"], &["--nope"], &["list", "--lock"]]
-    {
+    let sha = "a".repeat(40);
+    for args in [
+        &[][..],
+        &["bogus"],
+        &["install"],
+        &["install", "a/b", "c/d"],
+        &["install", "a/b", "--commit", "abc"],
+        &["update", "--commit", &sha],
+        &["update", "a.b", "--commit", &sha, "--check"],
+        &["remove"],
+        &["--nope"],
+        &["list", "--lock"],
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_serpantinum-core"))
             .arg("plugins")
             .args(args)
@@ -749,129 +773,378 @@ fn default_paths_follow_the_xdg_variables() {
     }
 }
 
-fn entry(id: &str, name: &str) -> Value {
-    json!({"id": id, "repo": "someone/thing", "name": name, "tags": ["a"]})
+fn none_to_update() -> Value {
+    json!({"updates": [], "failed": []})
 }
 
-fn registry_file(env: &Env, name: &str, plugins: Value) -> String {
-    let path = env.path(name);
-    fs::write(&path, json!({"schema": 1, "plugins": plugins}).to_string()).unwrap();
-    path.display().to_string()
+fn listing(id: &str, repo: &str, commit: &str, version: &str) -> Value {
+    json!({"id": id, "repo": repo, "commit": commit, "version": version, "name": "Sample", "tags": ["a"]})
 }
 
-fn registry(env: &Env, sources: &[&str], extra: &[&str]) -> Value {
-    let mut args = vec!["registry", "--registry-cache"];
-    let cache = env.path("registries").display().to_string();
-    args.push(&cache);
-    for source in sources {
-        args.extend(["--registry", source]);
-    }
-    args.extend(extra);
-    env.ok(&args)
+fn approval(out: &Value) -> (Value, Value) {
+    (out["installed"]["commit"].clone(), out["installed"]["approved"].clone())
+}
+
+fn error_of(out: &Value) -> &str {
+    out["failed"][0]["error"].as_str().unwrap()
 }
 
 #[test]
-fn a_local_registry_is_read_and_invalid_entries_are_reported() {
+fn an_id_and_a_listed_repository_mean_the_reviewed_commit() {
     let env = Env::new();
-    let file = registry_file(
-        &env,
-        "r.json",
+    let repo = env.repo("sample");
+    let reviewed = repo.version("1.0.0");
+    git(&repo.work, &["tag", "v1"]);
+    git(&repo.work, &["push", "--quiet", "origin", "v1"]);
+    env.list_at(&repo, &reviewed, "1.0.0");
+    let newer = repo.version("2.0.0");
+    git(&repo.work, &["tag", "--force", "v1"]);
+    git(&repo.work, &["push", "--quiet", "--force", "origin", "v1"]);
+
+    for target in [ID.to_owned(), repo.url()] {
+        let seen = env.ok(&["inspect", &target]);
+        assert_eq!((seen["commit"].clone(), seen["approved"].clone()), (json!(reviewed), json!(true)), "{target}");
+        assert_eq!((seen["ref"].clone(), seen["revoked"].clone()), (Value::Null, Value::Null));
+        assert_eq!(seen["registry"]["commit"], reviewed);
+        let out = env.ok(&["install", &target]);
+        assert_eq!(approval(&out), (json!(reviewed), json!(true)), "{target}");
+        assert_eq!(
+            (out["installed"]["ref"].clone(), out["installed"]["version"].clone()),
+            (Value::Null, json!("1.0.0"))
+        );
+    }
+    assert_eq!(env.lock()["plugins"][ID]["approved"], true);
+    assert_eq!(env.ok(&["list"])["plugins"][0]["approved"], true);
+
+    for reference in ["main", "v1"] {
+        let out = env.ok(&["install", &format!("{}@{reference}", repo.url())]);
+        assert_eq!(approval(&out), (json!(newer), json!(false)), "{reference}");
+    }
+    let out = env.ok(&["install", &format!("{}@{reviewed}", repo.url())]);
+    assert_eq!(approval(&out), (json!(reviewed), json!(true)));
+    assert_eq!(out["installed"]["ref"], reviewed);
+}
+
+#[test]
+fn an_id_must_be_listed() {
+    let env = Env::new();
+    env.registry(json!([]), json!([]));
+    for command in ["inspect", "install"] {
+        let error = env.fails(&[command, "no.such"]);
+        assert!(error.contains("no.such is not in the marketplace"), "{error}");
+    }
+}
+
+#[test]
+fn a_reviewed_commit_must_hold_the_listed_id_and_version() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let commit = repo.version("1.0.0");
+
+    env.registry(json!([listing("other.plugin", &repo.url(), &commit, "1.0.0")]), json!([]));
+    for target in ["other.plugin".to_owned(), repo.url()] {
+        let error = env.fails(&["install", &target]);
+        assert!(error.contains("manifest id"), "{error}");
+        assert!(env.fails(&["inspect", &target]).contains("manifest id"));
+    }
+    let out = env.ok(&["install", &format!("{}@main", repo.url())]);
+    assert_eq!(out["installed"]["approved"], false);
+    env.ok(&["remove", ID]);
+
+    env.list_at(&repo, &commit, "9.0.0");
+    for target in [ID.to_owned(), repo.url(), format!("{}@main", repo.url())] {
+        let error = env.fails(&["install", &target]);
+        assert!(error.contains("manifest version"), "{error}");
+    }
+    assert!(env.lock()["plugins"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn install_by_commit_keeps_the_ref_so_it_can_be_updated() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let seen = repo.version("1.0.0");
+    let main = format!("{}@main", repo.url());
+    assert_eq!(env.ok(&["inspect", &main])["commit"], seen);
+    let newer = repo.version("1.1.0");
+    let out = env.ok(&["install", &main, "--commit", &seen]);
+    assert_eq!(approval(&out), (json!(seen), json!(false)));
+    assert_eq!(out["installed"]["ref"], "main");
+    assert_eq!(env.ok(&["update", ID])["updated"][0]["commit"], newer);
+}
+
+#[test]
+fn a_commit_other_than_the_reviewed_one_is_unchecked() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let reviewed = repo.version("1.0.0");
+    let other = repo.version("1.1.0");
+    env.list_at(&repo, &reviewed, "1.0.0");
+    let out = env.ok(&["install", &repo.url(), "--commit", &other]);
+    assert_eq!(approval(&out), (json!(other), json!(false)));
+    let out = env.ok(&["install", ID, "--commit", &reviewed]);
+    assert_eq!(approval(&out), (json!(reviewed), json!(true)));
+}
+
+#[test]
+fn an_id_is_not_installed_at_a_commit_the_registry_no_longer_lists() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let seen = repo.version("1.0.0");
+    let newer = repo.version("1.1.0");
+    env.list_at(&repo, &newer, "1.1.0");
+    let error = env.fails(&["install", ID, "--commit", &seen]);
+    assert!(error.contains("test.sample has a newer checked version, try again"), "{error}");
+    assert!(env.lock()["plugins"].as_object().unwrap().is_empty() && !env.plugin_dir().join(ID).exists());
+}
+
+#[test]
+fn update_approved_applies_only_reviewed_commits() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.list_at(&repo, &first, "1.0.0");
+    env.ok(&["install", ID]);
+    assert_eq!(env.ok(&["update", ID, "--approved"]), json!({"updated": [], "failed": []}));
+    let second = repo.version("1.1.0");
+
+    env.registry(json!([]), json!([]));
+    let out = env.ok(&["update", ID, "--approved"]);
+    assert_eq!(out["updated"], json!([]));
+    assert!(error_of(&out).contains("no checked update"), "{out}");
+    assert_eq!(env.lock()["plugins"][ID]["commit"], first);
+    assert_eq!(env.lock()["plugins"][ID]["approved"], true);
+
+    env.list_at(&repo, &second, "1.1.0");
+    let out = env.ok(&["update", ID, "--approved"]);
+    assert_eq!(
+        (out["updated"][0]["commit"].clone(), out["updated"][0]["approved"].clone()),
+        (json!(second), json!(true))
+    );
+}
+
+#[test]
+fn an_approved_plugin_follows_the_registry() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.list_at(&repo, &first, "1.0.0");
+    env.ok(&["install", ID]);
+    let second = repo.version("1.1.0");
+    repo.version("1.2.0");
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
+
+    env.list_at(&repo, &second, "1.1.0");
+    let update = json!({"id": ID, "current": first, "latest": second, "approved": true, "version": "1.1.0"});
+    assert_eq!(env.ok(&["update", "--check"]), json!({"updates": [update], "failed": []}));
+    assert!(error_of(&env.ok(&["update", ID, "--commit", &first])).contains("follows the marketplace"));
+    let out = env.ok(&["update"]);
+    assert_eq!(
+        (out["updated"][0]["commit"].clone(), out["updated"][0]["approved"].clone()),
+        (json!(second), json!(true))
+    );
+
+    fs::remove_file(env.path("registry.json")).unwrap();
+    fs::remove_dir_all(env.path("registries")).unwrap();
+    assert!(error_of(&env.ok(&["update", ID])).contains("marketplace is unavailable"));
+    assert_eq!(env.lock()["plugins"][ID]["commit"], second);
+}
+
+#[test]
+fn update_without_ids_never_installs_unchecked_code() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.ok(&["install", &format!("{}@main", repo.url())]);
+    let second = repo.version("1.1.0");
+    assert_eq!(env.ok(&["update"]), json!({"updated": [], "failed": []}));
+    assert_eq!(env.lock()["plugins"][ID]["commit"], first);
+    repo.version("1.2.0");
+    let out = env.ok(&["update", ID, "--commit", &second]);
+    assert_eq!(
+        (out["updated"][0]["commit"].clone(), out["updated"][0]["approved"].clone()),
+        (json!(second), json!(false))
+    );
+}
+
+#[test]
+fn an_unchecked_install_becomes_approved_when_it_is_listed() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.ok(&["install", &format!("{}@main", repo.url())]);
+
+    env.list_at(&repo, &first, "1.0.0");
+    let update = json!({"id": ID, "current": first, "latest": first, "approved": true, "version": "1.0.0"});
+    assert_eq!(env.ok(&["update", "--check"])["updates"], json!([update]));
+    assert_eq!(env.ok(&["update"])["updated"][0]["approved"], true);
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
+
+    env.registry(json!([]), json!([]));
+    env.ok(&["install", &format!("{}@main", repo.url())]);
+    let second = repo.version("1.1.0");
+    env.list_at(&repo, &second, "1.1.0");
+    let out = env.ok(&["update"]);
+    assert_eq!(
+        (out["updated"][0]["commit"].clone(), out["updated"][0]["approved"].clone()),
+        (json!(second), json!(true))
+    );
+}
+
+#[test]
+fn an_approved_install_over_another_repository_needs_force() {
+    let env = Env::new();
+    let (one, two) = (env.repo("one"), env.repo("two"));
+    one.version("1.0.0");
+    let commit = two.version("2.0.0");
+    env.ok(&["install", &one.url()]);
+    env.list_at(&two, &commit, "2.0.0");
+    assert!(env.fails(&["install", ID]).contains("--force"));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
+    assert_eq!(env.ok(&["install", ID, "--force"])["installed"]["approved"], true);
+}
+
+#[test]
+fn revoked_plugins_are_reported_and_refused() {
+    for by_commit in [false, true] {
+        let env = Env::new();
+        let repo = env.repo("sample");
+        let first = repo.version("1.0.0");
+        env.list_at(&repo, &first, "1.0.0");
+        env.ok(&["install", ID]);
+        let second = repo.version("1.1.0");
+
+        let commit = if by_commit { json!(second) } else { Value::Null };
+        let revoked = json!([{"id": ID, "commit": commit, "reason": "Steals passwords"}]);
+        env.registry(json!([listing(ID, &repo.url(), &second, "1.1.0")]), revoked.clone());
+        assert_eq!(env.ok(&["inspect", ID])["revoked"], json!({"reason": "Steals passwords"}));
+        assert!(env.fails(&["install", ID]).contains("Steals passwords"));
+        assert!(error_of(&env.ok(&["update"])).contains("Steals passwords"));
+        assert!(error_of(&env.ok(&["update", ID])).contains("Steals passwords"));
+        assert!(error_of(&env.ok(&["update", "--check"])).contains("Steals passwords"));
+        assert_eq!(env.lock()["plugins"][ID]["commit"], first);
+        assert_eq!(env.ok(&["registry"])["revoked"], revoked);
+
+        fs::remove_file(env.path("registry.json")).unwrap();
+        let listed = env.ok(&["list"])["plugins"][0]["revoked"].clone();
+        let expected = if by_commit { Value::Null } else { json!({"reason": "Steals passwords"}) };
+        assert_eq!(listed, expected);
+    }
+}
+
+#[test]
+fn reserved_ids_are_refused() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    repo.publish(|m| m["id"] = json!("serpantinum.sample"));
+    assert!(env.fails(&["install", &repo.url()]).contains("reserved"));
+    assert_eq!(env.ok(&["inspect", &repo.url()])["validation"]["ok"], false);
+    let dir = mutated(&env, |m| m["id"] = json!("serpantinum.sample"));
+    assert_eq!(env.validate(&dir, &[]).1, 0);
+    env.ok(&["link", dir.to_str().unwrap()]);
+}
+
+#[test]
+fn local_ids_and_settings_are_checked() {
+    let settings = json!([
+        {"key": "on", "type": "switch", "label": "On", "default": true},
+        {"key": "minutes", "type": "number", "label": "@m", "default": 25, "min": 5, "max": 90},
+        {"key": "title", "type": "text", "label": "T", "default": "icon.png.missing.png"},
+        {"key": "mode_2", "type": "select", "label": "M", "default": "a", "options": [{"value": "a", "label": "A"}]}
+    ]);
+    let env = Env::new();
+    let dir = mutated(&env, |m| {
+        m["contributes"]["settings"] = settings.clone();
+        m["contributes"]["widgets"][0]["settings"] = settings.clone();
+        m["contributes"]["somethingNew"] = json!([{"id": "Any"}]);
+    });
+    let (report, code) = env.validate(&dir, &[]);
+    assert_eq!(code, 0, "{report}");
+
+    let one = |setting: Value| -> Edit { Box::new(move |m| m["contributes"]["settings"] = json!([setting])) };
+    let cases: Vec<(&str, Edit)> = vec![
+        ("contributes.barModules[0].id", Box::new(|m| m["contributes"]["barModules"][0]["id"] = json!("Clock"))),
+        ("contributes.windows[0].id", Box::new(|m| m["contributes"]["windows"][0]["id"] = json!("a.b"))),
+        ("contributes.windows[1].id", Box::new(|m| m["contributes"]["windows"] = json!([{"id": "a"}, {"id": "a"}]))),
+        ("contributes.settings", Box::new(|m| m["contributes"]["settings"] = json!("logo"))),
+        ("contributes.settings", Box::new(|m| m["contributes"]["settings"] = json!({}))),
+        ("contributes.widgets[0].settings", Box::new(|m| m["contributes"]["widgets"][0]["settings"] = json!("x"))),
+        ("contributes.settings[0].key", one(json!({"key": "1a", "type": "text", "label": "L", "default": ""}))),
+        ("contributes.settings[0].type", one(json!({"key": "a", "type": "color", "label": "L", "default": ""}))),
+        ("contributes.settings[0].label", one(json!({"key": "a", "type": "text", "default": ""}))),
+        ("contributes.settings[0].default", one(json!({"key": "a", "type": "switch", "label": "L", "default": 1}))),
+        ("contributes.settings[0].default", one(json!({"key": "a", "type": "text", "label": "L"}))),
+        (
+            "contributes.settings[0].max",
+            one(json!({"key": "a", "type": "number", "label": "L", "default": 1, "min": 0})),
+        ),
+        (
+            "contributes.settings[0].options",
+            one(json!({"key": "a", "type": "select", "label": "L", "default": "a", "options": []})),
+        ),
+        (
+            "contributes.settings[1].key",
+            Box::new(|m| {
+                let setting = json!({"key": "a", "type": "text", "label": "L", "default": ""});
+                m["contributes"]["settings"] = json!([setting.clone(), setting]);
+            }),
+        ),
+    ];
+    for (field, edit) in cases {
+        let env = Env::new();
+        let dir = mutated(&env, edit);
+        let (report, code) = env.validate(&dir, &[]);
+        assert!(code == 1 && error_fields(&report).contains(&field.to_owned()), "{field}: {report}");
+    }
+}
+
+#[test]
+fn old_lock_files_read_as_unchecked() {
+    let env = Env::new();
+    let lock = env.path("state/plugins.lock.json");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, json!({"schema": 1, "plugins": {ID: {"source": "github", "version": "1.0.0"}}}).to_string())
+        .unwrap();
+    let entry = env.ok(&["list"])["plugins"][0].clone();
+    assert_eq!((entry["approved"].clone(), entry["revoked"].clone()), (json!(false), Value::Null));
+}
+
+#[test]
+fn invalid_registry_entries_are_reported() {
+    let env = Env::new();
+    let sha = "a".repeat(40);
+    let good = listing("one.plugin", "someone/one", &sha, "1.0.0");
+    let with = |key: &str, value: Value| {
+        let mut entry = listing("bad.plugin", "someone/bad", &sha, "1.0.0");
+        entry[key] = value;
+        entry
+    };
+    env.registry(
         json!([
-            entry("one.plugin", "One"),
-            {"id": "BAD", "repo": "a/b", "name": "x"},
-            {"id": "two.plugin", "repo": "a/b", "name": ""},
-            {"id": "three.plugin", "repo": "not a repo", "name": "x"},
-            {"id": "four.plugin", "repo": "https://example.com/x.git", "name": "Four", "authors": [1]},
-            {"id": "five.plugin", "repo": "https://example.com/x.git", "name": "Five", "ref": null},
+            good,
+            with("id", json!("BAD")),
+            with("name", json!("")),
+            with("repo", json!("https://github.com/a/b")),
+            with("repo", json!("a/b@main")),
+            with("commit", json!("A".repeat(40))),
+            with("commit", json!("abc")),
+            with("version", Value::Null),
+            with("authors", json!([1])),
+            good,
             7
         ]),
+        json!([]),
     );
-    let out = registry(&env, &[&file], &[]);
-    let ids: Vec<_> = out["plugins"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["one.plugin", "five.plugin"]);
-    assert_eq!(out["plugins"][0]["registry"], file);
-    assert_eq!(out["plugins"][0]["installed"], Value::Null);
-    let source = &out["sources"][0];
+    let out = env.ok(&["registry"]);
     assert_eq!(
-        (source["ok"].clone(), source["count"].clone(), source["stale"].clone()),
-        (json!(true), json!(2), json!(false))
+        (out["ok"].clone(), out["stale"].clone(), out["error"].clone()),
+        (json!(true), json!(false), Value::Null)
     );
-    assert_eq!((source["error"].clone(), source["fetchedAt"].clone()), (Value::Null, Value::Null));
-    let invalid: Vec<_> = source["invalid"].as_array().unwrap().iter().map(|i| i["index"].as_u64().unwrap()).collect();
-    assert_eq!(invalid, [1, 2, 3, 4, 6]);
-}
-
-#[test]
-fn a_missing_or_broken_local_registry_is_not_a_failure_of_the_command() {
-    let env = Env::new();
-    let broken = env.path("broken.json");
-    fs::write(&broken, "{").unwrap();
-    let missing = env.path("missing.json").display().to_string();
-    let out = registry(&env, &[&missing, broken.to_str().unwrap()], &[]);
-    assert_eq!(out["plugins"], json!([]));
-    for source in out["sources"].as_array().unwrap() {
-        assert_eq!(source["ok"], false);
-        assert!(source["error"].is_string());
-    }
-}
-
-#[test]
-fn the_first_registry_wins_a_duplicate_id() {
-    let env = Env::new();
-    let first = registry_file(&env, "a.json", json!([entry("dup.plugin", "First"), entry("only.a", "A")]));
-    let second = registry_file(&env, "b.json", json!([entry("dup.plugin", "Second"), entry("only.b", "B")]));
-    let out = registry(&env, &[&first, &second], &[]);
-    let names: Vec<_> = out["plugins"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["First", "A", "B"]);
-    assert_eq!(out["plugins"][2]["registry"], second);
-    assert_eq!(out["sources"][1]["count"], 2);
-}
-
-#[test]
-fn a_git_registry_is_cached_refreshed_and_used_stale_when_the_remote_breaks() {
-    let env = Env::new();
-    let repo = env.repo("registry");
-    repo.publish_registry(&json!({"schema": 1, "plugins": [entry("git.one", "One")]}));
-    let source = repo.url();
-
-    let out = registry(&env, &[&source], &[]);
-    assert_eq!(out["plugins"][0]["id"], "git.one");
-    let report = &out["sources"][0];
-    assert_eq!((report["ok"].clone(), report["stale"].clone()), (json!(true), json!(false)));
-    assert!(report["fetchedAt"].as_str().unwrap().ends_with('Z'));
-    let dirs: Vec<_> = fs::read_dir(env.path("registries")).unwrap().flatten().collect();
-    assert_eq!(dirs.len(), 1);
-    assert_eq!(dirs[0].file_name().len(), 64);
-    let mut kept: Vec<_> =
-        fs::read_dir(dirs[0].path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
-    kept.sort();
-    assert_eq!(kept, ["fetched_at", "registry.json"]);
-
-    repo.publish_registry(&json!({"schema": 1, "plugins": [entry("git.one", "One"), entry("git.two", "Two")]}));
-    assert_eq!(registry(&env, &[&source], &[])["plugins"].as_array().unwrap().len(), 1);
-    assert_eq!(registry(&env, &[&source], &["--refresh"])["plugins"].as_array().unwrap().len(), 2);
-
-    fs::rename(&repo.bare, env.path("moved.git")).unwrap();
-    assert_eq!(registry(&env, &[&source], &[])["sources"][0]["stale"], false);
-    let out = registry(&env, &[&source], &["--refresh"]);
-    let report = &out["sources"][0];
-    assert_eq!((report["ok"].clone(), report["stale"].clone()), (json!(true), json!(true)));
-    assert!(report["error"].is_string() && report["fetchedAt"].is_string());
-    assert_eq!(out["plugins"].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn a_git_registry_that_cannot_be_fetched_and_was_never_cached_fails_softly() {
-    let env = Env::new();
-    let gone = format!("file://{}", env.path("nowhere.git").display());
-    let out = registry(&env, &[&gone], &[]);
-    assert_eq!(out["sources"][0]["ok"], false);
-    assert_eq!(out["plugins"], json!([]));
-
-    let repo = env.repo("empty");
-    repo.version("1.0.0");
-    let out = registry(&env, &[&repo.url()], &[]);
-    assert!(out["sources"][0]["error"].as_str().unwrap().contains("registry.json"));
+    assert_eq!(out["plugins"].as_array().unwrap().len(), 1);
+    assert_eq!(out["plugins"][0]["installed"], Value::Null);
+    assert!(out["fetchedAt"].as_str().unwrap().ends_with('Z'));
+    let invalid: Vec<_> = out["invalid"].as_array().unwrap().iter().map(|i| i["index"].as_u64().unwrap()).collect();
+    assert_eq!(invalid, (1..11).collect::<Vec<_>>());
 }
 
 #[test]
@@ -880,9 +1153,13 @@ fn registry_entries_say_what_is_installed() {
     let repo = env.repo("sample");
     let commit = repo.version("1.0.0");
     env.ok(&["install", &repo.url()]);
-    let file = registry_file(&env, "r.json", json!([entry(ID, "Sample"), entry("other.plugin", "Other")]));
-    let out = registry(&env, &[&file], &[]);
-    assert_eq!(out["plugins"][0]["installed"], json!({"commit": commit, "version": "1.0.0", "source": "url"}));
+    env.registry(
+        json!([listing(ID, &repo.url(), &commit, "1.0.0"), listing("other.plugin", "a/b", &commit, "1.0.0")]),
+        json!([]),
+    );
+    let out = env.ok(&["registry"]);
+    let installed = json!({"commit": commit, "version": "1.0.0", "source": "url", "approved": false});
+    assert_eq!(out["plugins"][0]["installed"], installed);
     assert_eq!(out["plugins"][1]["installed"], Value::Null);
 
     let extra = env.path("extra.json");
@@ -891,8 +1168,92 @@ fn registry_entries_say_what_is_installed() {
         json!({"schema": 1, "plugins": {"other.plugin": {"source": "github", "version": "3.0.0"}}}).to_string(),
     )
     .unwrap();
-    let out = registry(&env, &[&file], &["--extra-lock", extra.to_str().unwrap()]);
-    assert_eq!(out["plugins"][1]["installed"], json!({"commit": null, "version": "3.0.0", "source": "nix"}));
+    let out = env.ok(&["registry", "--extra-lock", extra.to_str().unwrap()]);
+    let installed = json!({"commit": null, "version": "3.0.0", "source": "nix", "approved": false});
+    assert_eq!(out["plugins"][1]["installed"], installed);
+}
+
+#[test]
+fn a_cached_registry_is_used_stale_and_only_for_its_own_source() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let commit = repo.version("1.0.0");
+
+    let out = env.ok(&["registry"]);
+    assert_eq!((out["ok"].clone(), out["plugins"].clone()), (json!(false), json!([])));
+    assert!(out["error"].is_string() && out["fetchedAt"].is_null());
+    assert!(env.fails(&["install", ID]).contains("marketplace is unavailable"));
+    assert_eq!(env.ok(&["install", &repo.url()])["installed"]["approved"], false);
+
+    env.list_at(&repo, &commit, "1.0.0");
+    env.ok(&["registry"]);
+    fs::remove_file(env.path("registry.json")).unwrap();
+    let out = env.ok(&["registry"]);
+    assert_eq!((out["ok"].clone(), out["stale"].clone()), (json!(true), json!(true)));
+    assert!(out["error"].is_string() && out["fetchedAt"].is_string());
+    assert_eq!(env.ok(&["install", ID])["installed"]["approved"], true);
+
+    let other = env.path("other.json").display().to_string();
+    for source in [other.as_str(), "registry.json", "http://example.com/r.json"] {
+        let out = env.ok(&["registry", "--registry", source]);
+        assert_eq!((out["ok"].clone(), out["plugins"].clone()), (json!(false), json!([])), "{source}");
+    }
+}
+
+/// Answers every request with the status and body it holds at that moment
+fn serve(answer: Arc<Mutex<(u16, String)>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/registry.json", listener.local_addr().unwrap().port());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+            let (status, body) = answer.lock().unwrap().clone();
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body.as_bytes()));
+        }
+    });
+    url
+}
+
+#[test]
+fn an_http_registry_is_cached_refreshed_and_limited() {
+    let env = Env::new();
+    let sha = "a".repeat(40);
+    let body = |ids: &[&str]| {
+        let plugins: Vec<_> = ids.iter().map(|id| listing(id, "someone/x", &sha, "1.0.0")).collect();
+        json!({"schema": 1, "plugins": plugins}).to_string()
+    };
+    let answer = Arc::new(Mutex::new((200, body(&["one.plugin"]))));
+    let url = serve(answer.clone());
+    let count = |extra: &[&str]| {
+        let out = env.ok(&[&["registry", "--registry", &url][..], extra].concat());
+        (out["ok"].clone(), out["plugins"].as_array().unwrap().len(), out["stale"].clone())
+    };
+    assert_eq!(count(&[]), (json!(true), 1, json!(false)));
+    *answer.lock().unwrap() = (200, body(&["one.plugin", "two.plugin"]));
+    assert_eq!(count(&[]), (json!(true), 1, json!(false)));
+    assert_eq!(count(&["--refresh"]), (json!(true), 2, json!(false)));
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 3600);
+    let stamp = fs::File::options().write(true).open(env.path("registries/fetched_at")).unwrap();
+    *answer.lock().unwrap() = (500, String::new());
+    assert_eq!(count(&[]), (json!(true), 2, json!(false)));
+    stamp.set_modified(old).unwrap();
+    assert_eq!(count(&[]), (json!(true), 2, json!(true)));
+
+    *answer.lock().unwrap() = (200, " ".repeat(6 * 1024 * 1024));
+    assert_eq!(count(&["--refresh"]), (json!(true), 2, json!(true)));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_serpantinum-core"))
+        .args(["plugins", "registry", "--registry", &url, "--registry-cache"])
+        .arg(env.path("strict"))
+        .env("HOME", env.root.path())
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(out["ok"], false);
 }
 
 #[test]
@@ -911,7 +1272,7 @@ fn install_removes_its_staged_tree_and_inspect_keeps_it_for_a_pinned_install() {
     env.ok(&["install", &format!("{}@main", repo.url())]);
     assert!(!env.path("staging").join(&second).exists());
     let third = repo.version("1.2.0");
-    env.ok(&["update"]);
+    env.ok(&["update", ID]);
     assert!(!env.path("staging").join(&third).exists());
     assert_eq!(read_manifest(&env.plugin_dir().join(ID))["version"], "1.2.0");
 }

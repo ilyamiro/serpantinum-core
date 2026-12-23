@@ -9,7 +9,8 @@ use serde_json::{Value as Json, json};
 
 use super::lock::{self, Entry, Guard, Lock};
 use super::manifest::{self, Validation, valid_id};
-use super::source::{Source, is_commit};
+use super::registry::{self, Listing, Registry, revocation};
+use super::source::{Source, is_commit, normalized};
 use super::{Command, Context, Reply, git};
 
 pub fn run(command: &Command, cx: &Context) -> Result<Reply, String> {
@@ -19,14 +20,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Reply, String> {
             let validation = manifest::validate(dir, cx.version.as_ref());
             Ok(Reply { json: validation.to_json(true), ok: validation.ok() })
         }
-        Command::Inspect(source) => inspect(cx, source),
-        Command::Install { source, force } => install(cx, source, *force),
-        Command::Update { ids, check: true } => update_check(cx, ids),
-        Command::Update { ids, check: false } => update(cx, ids),
+        Command::Inspect(target) => inspect(cx, target),
+        Command::Install { target, commit, force } => install(cx, target, commit.as_deref(), *force),
+        Command::Update { ids, check: true, .. } => update_check(cx, ids),
+        Command::Update { ids, commit, check: false, approved } => update(cx, ids, commit.as_deref(), *approved),
         Command::Remove { id, purge } => remove(cx, id, *purge, false),
         Command::Link { dir, force } => link(cx, dir, *force),
         Command::Unlink(id) => remove(cx, id, false, true),
-        Command::Registry { sources, refresh } => reply(super::registry::run(cx, sources, *refresh)?),
+        Command::Registry => reply(registry::run(cx)?),
     }
 }
 
@@ -102,11 +103,107 @@ fn list(cx: &Context) -> Result<Reply, String> {
     reply(json!({"plugins": plugins.iter().map(|(id, entry)| cx.entry_json(id, entry)).collect::<Vec<_>>()}))
 }
 
-fn inspect(cx: &Context, text: &str) -> Result<Reply, String> {
+/// What a TARGET names: a repository, and its listing when the marketplace decides the commit
+struct Target {
+    source: Source,
+    listed: Option<Listing>,
+}
+
+/// Resolves a plugin id, or a git source, against the registry
+fn resolve(cx: &Context, text: &str) -> Result<(Target, Registry), String> {
+    if valid_id(text) {
+        let registry = registry::load(cx);
+        if !registry.ok() {
+            let why = registry.error.as_deref().unwrap_or_default();
+            return Err(format!("the marketplace is unavailable: {why}"));
+        }
+        let listing = registry.by_id(text).cloned().ok_or_else(|| format!("{text} is not in the marketplace"))?;
+        let source = Source::parse(&listing.repo, cx.any_host)?;
+        return Ok((Target { source, listed: Some(listing) }, registry));
+    }
     let source = Source::parse(text, cx.any_host)?;
+    let registry = registry::load(cx);
+    let listed = registry.by_repo(&source.url).next().filter(|_| source.reference.is_none()).cloned();
+    Ok((Target { source, listed }, registry))
+}
+
+/// A fetched target, checked against the registry
+struct Candidate {
+    source: Source,
+    fetched: git::Fetched,
+    validation: Validation,
+    approved: bool,
+    listing: Option<Listing>,
+    revoked: Option<String>,
+}
+
+/// Fetches `commit`, or else the commit the target stands for. Approval comes from what was fetched
+fn candidate(cx: &Context, text: &str, commit: Option<&str>) -> Result<Candidate, String> {
+    let (Target { source, listed }, registry) = resolve(cx, text)?;
+    if valid_id(text) && commit.is_some_and(|c| listed.as_ref().is_some_and(|l| l.commit != c)) {
+        return Err(format!("{text} has a newer checked version, try again"));
+    }
+    let pinned = commit.or(listed.as_ref().map(|l| l.commit.as_str()));
+    let fetched = fetch(cx, &source, pinned)?;
+    let mut validation = manifest::validate(&fetched.dir, cx.version.as_ref());
+    validation.reserve(source.repo.as_deref());
+    let id = validation.id().map(str::to_owned);
+    let same = |l: &&Listing| l.commit == fetched.commit && Some(&l.id) == id.as_ref();
+    let reviewed = match &listed {
+        Some(listing) if listing.commit == fetched.commit => Some(listing),
+        _ => registry.by_repo(&source.url).find(same),
+    };
+    if let Some(listing) = reviewed {
+        check_listing(listing, &validation)?;
+    }
+    let approved = reviewed.is_some();
+    let listing = reviewed
+        .or_else(|| registry.by_repo(&source.url).find(|l| Some(&l.id) == id.as_ref()))
+        .or_else(|| registry.by_repo(&source.url).next())
+        .cloned();
+    let revoked = id.and_then(|id| revocation(&registry.revoked(cx), &id, Some(&fetched.commit)));
+    Ok(Candidate { source, fetched, validation, approved, listing, revoked })
+}
+
+/// Fetches the source, at exactly `commit` when there is one
+fn fetch(cx: &Context, source: &Source, commit: Option<&str>) -> Result<git::Fetched, String> {
+    let mut source = source.clone();
+    if let Some(commit) = commit {
+        source.reference = Some(commit.to_owned());
+    }
     git::prune(&cx.staging, source.reference.as_deref().filter(|_| source.is_commit()));
     let fetched = git::fetch(&source, &cx.staging)?;
-    let validation = manifest::validate(&fetched.dir, cx.version.as_ref());
+    match commit {
+        Some(commit) if commit != fetched.commit => Err(format!("{commit} is not a commit of {}", source.url)),
+        _ => Ok(fetched),
+    }
+}
+
+/// A reviewed commit must hold the plugin and the version the registry says it does
+fn check_listing(listing: &Listing, validation: &Validation) -> Result<(), String> {
+    let manifest = validation.manifest.as_ref();
+    for (key, expected) in [("id", &listing.id), ("version", &listing.version)] {
+        let found = manifest.and_then(|m| m[key].as_str()).unwrap_or_default();
+        if found != expected {
+            return Err(format!("the manifest {key} is {found:?}, but the marketplace lists {expected:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn refuse_revoked(id: &str, revoked: Option<String>) -> Result<(), String> {
+    match revoked {
+        Some(reason) => Err(format!("{id} is revoked: {reason}")),
+        None => Ok(()),
+    }
+}
+
+fn revoked_json(reason: Option<String>) -> Json {
+    reason.map_or(Json::Null, |reason| json!({"reason": reason}))
+}
+
+fn inspect(cx: &Context, text: &str) -> Result<Reply, String> {
+    let Candidate { source, fetched, validation, approved, listing, revoked } = candidate(cx, text, None)?;
     let lock = Lock::load(&cx.lock)?;
     let installed =
         validation.id().and_then(|id| lock.get(id)).map(|e| json!({"commit": e.commit, "version": e.version}));
@@ -120,17 +217,20 @@ fn inspect(cx: &Context, text: &str) -> Result<Reply, String> {
         "manifest": validation.manifest,
         "validation": validation.to_json(false),
         "installed": installed,
+        "approved": approved,
+        "registry": listing.map(|l| l.json),
+        "revoked": revoked_json(revoked),
     }))
 }
 
-fn install(cx: &Context, text: &str, force: bool) -> Result<Reply, String> {
-    let source = Source::parse(text, cx.any_host)?;
-    git::prune(&cx.staging, source.reference.as_deref().filter(|_| source.is_commit()));
-    let fetched = git::fetch(&source, &cx.staging)?;
-    let (id, version) = valid_manifest(&manifest::validate(&fetched.dir, cx.version.as_ref()))?;
+fn install(cx: &Context, text: &str, commit: Option<&str>, force: bool) -> Result<Reply, String> {
+    let Candidate { source, fetched, validation, approved, revoked, .. } = candidate(cx, text, commit)?;
+    let (id, version) = valid_manifest(&validation)?;
+    refuse_revoked(&id, revoked)?;
     let _guard = Guard::acquire(&cx.lock)?;
     let mut lock = Lock::load(&cx.lock)?;
-    let same_repo = |e: &Entry| e.source != "link" && e.url.as_deref() == Some(source.url.as_str());
+    let url = normalized(&source.url);
+    let same_repo = |e: &Entry| e.source != "link" && e.url.as_deref().is_some_and(|u| normalized(u) == url);
     cx.check_free(&lock, &id, force, same_repo)?;
     cx.place_copy(&fetched.dir, &id)?;
     remove_any(&fetched.dir)?;
@@ -143,6 +243,7 @@ fn install(cx: &Context, text: &str, force: bool) -> Result<Reply, String> {
         reference: source.reference,
         commit: Some(fetched.commit),
         version,
+        approved,
         installed_at,
         updated_at: now,
         dir: None,
@@ -152,9 +253,64 @@ fn install(cx: &Context, text: &str, force: bool) -> Result<Reply, String> {
     reply(json!({"installed": cx.entry_json(&id, &entry)}))
 }
 
-fn selected(lock: &Lock, ids: &[String]) -> Result<Vec<(String, Entry)>, String> {
+/// The listing an installed plugin follows: the one of its id and repository
+fn followed<'a>(registry: &'a Registry, id: &str, entry: &Entry) -> Option<&'a Listing> {
+    if !matches!(entry.source.as_str(), "github" | "url") {
+        return None;
+    }
+    registry.by_repo(entry.url.as_deref()?).find(|l| l.id == id)
+}
+
+/// The commit an installed plugin would be updated to
+struct Plan {
+    source: Source,
+    commit: String,
+    listing: Option<Listing>,
+}
+
+fn plan(
+    cx: &Context,
+    registry: &Registry,
+    id: &str,
+    entry: &Entry,
+    wanted: Option<&str>,
+) -> Result<Option<Plan>, String> {
+    let listing = followed(registry, id, entry).cloned();
+    let source = entry_source(entry).filter(|_| listing.is_some() || updatable(entry)).ok_or("it cannot be updated")?;
+    let commit = match &listing {
+        Some(l) if wanted.is_some_and(|w| w != l.commit) => {
+            return Err(format!("it follows the marketplace, which has {}", l.commit));
+        }
+        Some(l) if entry.approved && entry.commit.as_ref() == Some(&l.commit) => return Ok(None),
+        Some(l) => l.commit.clone(),
+        None if entry.approved && !registry.ok() => return Err("the marketplace is unavailable".to_owned()),
+        None => {
+            let commit = match wanted {
+                Some(commit) => commit.to_owned(),
+                None => git::remote_commit(&source)?,
+            };
+            if entry.commit.as_ref() == Some(&commit) {
+                return Ok(None);
+            }
+            commit
+        }
+    };
+    refuse_revoked(id, revocation(&registry.revoked(cx), id, Some(&commit)))?;
+    Ok(Some(Plan { source, commit, listing }))
+}
+
+/// The registry, loaded only when an installed plugin could be in it
+fn registry_for(cx: &Context, lock: &Lock) -> Registry {
+    if lock.plugins.iter().any(|(_, e)| matches!(e.source.as_str(), "github" | "url")) {
+        registry::load(cx)
+    } else {
+        Registry::default()
+    }
+}
+
+fn selected(lock: &Lock, ids: &[String], all: impl Fn(&str, &Entry) -> bool) -> Result<Vec<(String, Entry)>, String> {
     if ids.is_empty() {
-        return Ok(lock.plugins.iter().filter(|(_, e)| updatable(e)).cloned().collect());
+        return Ok(lock.plugins.iter().filter(|(id, e)| all(id, e)).cloned().collect());
     }
     ids.iter()
         .map(|id| lock.get(id).map(|e| (id.clone(), e.clone())).ok_or_else(|| format!("{id} is not installed")))
@@ -162,21 +318,45 @@ fn selected(lock: &Lock, ids: &[String]) -> Result<Vec<(String, Entry)>, String>
 }
 
 fn update_check(cx: &Context, ids: &[String]) -> Result<Reply, String> {
-    let mut updates = Vec::new();
-    for (id, entry) in selected(&Lock::load(&cx.lock)?, ids)?.iter().filter(|(_, e)| updatable(e)) {
-        let Some(source) = entry_source(entry) else { continue };
-        let latest = git::remote_commit(&source).map_err(|e| format!("{id}: {e}"))?;
-        if entry.commit.as_deref() != Some(latest.as_str()) {
-            updates.push(json!({"id": id, "ref": entry.reference, "current": entry.commit, "latest": latest}));
+    let lock = Lock::load(&cx.lock)?;
+    let registry = registry_for(cx, &lock);
+    let checkable = |id: &str, e: &Entry| followed(&registry, id, e).is_some() || updatable(e);
+    let (mut updates, mut failed) = (Vec::new(), Vec::new());
+    for (id, entry) in selected(&lock, ids, checkable)?.iter().filter(|(id, e)| checkable(id, e)) {
+        match plan(cx, &registry, id, entry, None) {
+            Ok(Some(plan)) => updates.push(json!({
+                "id": id,
+                "current": entry.commit,
+                "latest": plan.commit,
+                "approved": plan.listing.is_some(),
+                "version": plan.listing.map(|l| l.version),
+            })),
+            Ok(None) => {}
+            Err(error) => failed.push(json!({"id": id, "error": error})),
         }
     }
-    reply(json!({"updates": updates}))
+    reply(json!({"updates": updates, "failed": failed}))
 }
 
-fn update(cx: &Context, ids: &[String]) -> Result<Reply, String> {
+fn update(cx: &Context, ids: &[String], commit: Option<&str>, approved: bool) -> Result<Reply, String> {
+    let lock = Lock::load(&cx.lock)?;
+    let registry = registry_for(cx, &lock);
+    let reviewed = |id: &str, e: &Entry| followed(&registry, id, e).is_some();
     let (mut updated, mut failed) = (Vec::new(), Vec::new());
-    for (id, entry) in selected(&Lock::load(&cx.lock)?, ids)? {
-        match update_one(cx, &id, &entry) {
+    for (id, entry) in selected(&lock, ids, reviewed)? {
+        let planned = if approved && !reviewed(&id, &entry) {
+            Err("it has no checked update in the marketplace".to_owned())
+        } else {
+            plan(cx, &registry, &id, &entry, commit)
+        };
+        let result = match planned {
+            Ok(Some(plan)) => update_one(cx, &id, &entry, plan).map(Some),
+            Ok(None) if !ids.is_empty() => {
+                refuse_revoked(&id, revocation(&registry.revoked(cx), &id, entry.commit.as_deref())).map(|()| None)
+            }
+            other => other.map(|_| None),
+        };
+        match result {
             Ok(Some(entry)) => updated.push(entry),
             Ok(None) => {}
             Err(error) => failed.push(json!({"id": id, "error": error})),
@@ -185,27 +365,32 @@ fn update(cx: &Context, ids: &[String]) -> Result<Reply, String> {
     reply(json!({"updated": updated, "failed": failed}))
 }
 
-fn update_one(cx: &Context, id: &str, entry: &Entry) -> Result<Option<Json>, String> {
-    let source = entry_source(entry).filter(|_| updatable(entry)).ok_or("it cannot be updated")?;
-    if entry.commit.as_deref() == Some(git::remote_commit(&source)?.as_str()) {
-        return Ok(None);
-    }
-    let fetched = git::fetch(&source, &cx.staging)?;
-    let (new_id, version) = valid_manifest(&manifest::validate(&fetched.dir, cx.version.as_ref()))?;
+fn update_one(cx: &Context, id: &str, old: &Entry, plan: Plan) -> Result<Json, String> {
+    let fetched = fetch(cx, &plan.source, Some(&plan.commit))?;
+    let mut validation = manifest::validate(&fetched.dir, cx.version.as_ref());
+    validation.reserve(plan.source.repo.as_deref());
+    let (new_id, version) = valid_manifest(&validation)?;
     if new_id != id {
         return Err(format!("the manifest id changed to {new_id}"));
+    }
+    if let Some(listing) = &plan.listing {
+        check_listing(listing, &validation)?;
     }
     let _guard = Guard::acquire(&cx.lock)?;
     let mut lock = Lock::load(&cx.lock)?;
     let mut entry = lock.get(id).cloned().ok_or("it is no longer installed")?;
+    if entry.url != old.url {
+        return Err("it was reinstalled from elsewhere meanwhile".to_owned());
+    }
     cx.place_copy(&fetched.dir, id)?;
     remove_any(&fetched.dir)?;
     entry.commit = Some(fetched.commit);
     entry.version = version;
+    entry.approved = plan.listing.is_some();
     entry.updated_at = lock::now();
     lock.set(id, entry.clone());
     lock.save(&cx.lock)?;
-    Ok(Some(cx.entry_json(id, &entry)))
+    Ok(cx.entry_json(id, &entry))
 }
 
 fn remove(cx: &Context, id: &str, purge: bool, links_only: bool) -> Result<Reply, String> {
@@ -257,6 +442,7 @@ fn link(cx: &Context, dir: &Path, force: bool) -> Result<Reply, String> {
         reference: None,
         commit: None,
         version,
+        approved: false,
         installed_at,
         updated_at: now,
         dir: None,
@@ -271,6 +457,7 @@ impl Context {
     fn entry_json(&self, id: &str, entry: &Entry) -> Json {
         let dir = entry.dir.clone().unwrap_or_else(|| self.plugins_dir.join(id));
         let validation = manifest::validate(&dir, self.version.as_ref());
+        let revoked = revocation(&registry::cached_revoked(self), id, entry.commit.as_deref());
         json!({
             "id": id,
             "dir": dir.display().to_string(),
@@ -280,6 +467,8 @@ impl Context {
             "ref": entry.reference,
             "commit": entry.commit,
             "version": validation.version().unwrap_or(&entry.version),
+            "approved": entry.approved,
+            "revoked": revoked_json(revoked),
             "installedAt": entry.installed_at,
             "updatedAt": entry.updated_at,
             "manifest": validation.manifest,

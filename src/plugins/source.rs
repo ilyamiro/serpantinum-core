@@ -64,6 +64,15 @@ impl Source {
     }
 }
 
+/// `url` as repositories are compared: without a closing `/` or `.git`, and for GitHub in
+/// lowercase
+pub fn normalized(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://github.com/") { lower } else { url.to_owned() }
+}
+
 /// Whether `text` is a full commit hash
 pub fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
