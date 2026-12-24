@@ -1219,7 +1219,8 @@ fn a_preview_is_required_of_repositories_and_advised_to_authors() {
     let png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut big = png.clone();
     big.resize(5 * 1024 * 1024 + 1, 0);
-    let cases: Vec<(&str, Option<&str>, Vec<u8>, Option<&str>)> = vec![
+    type Case = (&'static str, Option<&'static str>, Vec<u8>, Option<&'static str>);
+    let cases: Vec<Case> = vec![
         ("missing", None, Vec::new(), Some("there is no preview.png")),
         ("content", Some("preview.png"), b"<svg/>".to_vec(), Some("is not a PNG, JPEG or WebP image")),
         ("large", Some("preview.png"), big, Some("is bigger than 5 MiB")),
