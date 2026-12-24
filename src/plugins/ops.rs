@@ -17,7 +17,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Reply, String> {
     match command {
         Command::List => list(cx),
         Command::Validate(dir) => {
-            let validation = manifest::validate(dir, cx.version.as_ref());
+            let mut validation = manifest::validate(dir, cx.version.as_ref());
+            validation.warn_reserved();
+            validation.warn_preview(dir);
             Ok(Reply { json: validation.to_json(true), ok: validation.ok() })
         }
         Command::Inspect(target) => inspect(cx, target),
@@ -147,6 +149,7 @@ fn candidate(cx: &Context, text: &str, commit: Option<&str>) -> Result<Candidate
     let fetched = fetch(cx, &source, pinned)?;
     let mut validation = manifest::validate(&fetched.dir, cx.version.as_ref());
     validation.reserve(source.repo.as_deref());
+    validation.require_preview(&fetched.dir);
     let id = validation.id().map(str::to_owned);
     let same = |l: &&Listing| l.commit == fetched.commit && Some(&l.id) == id.as_ref();
     let reviewed = match &listed {
@@ -324,13 +327,24 @@ fn update_check(cx: &Context, ids: &[String]) -> Result<Reply, String> {
     let (mut updates, mut failed) = (Vec::new(), Vec::new());
     for (id, entry) in selected(&lock, ids, checkable)?.iter().filter(|(id, e)| checkable(id, e)) {
         match plan(cx, &registry, id, entry, None) {
-            Ok(Some(plan)) => updates.push(json!({
-                "id": id,
-                "current": entry.commit,
-                "latest": plan.commit,
-                "approved": plan.listing.is_some(),
-                "version": plan.listing.map(|l| l.version),
-            })),
+            Ok(Some(plan)) => {
+                let permissions =
+                    plan.listing.as_ref().map(|l| l.json["permissions"].as_array().cloned().unwrap_or_default());
+                let installed = manifest::validate(&cx.plugins_dir.join(id), None).permissions();
+                let added = permissions
+                    .as_ref()
+                    .zip(installed)
+                    .map(|(next, held)| next.iter().filter(|p| !held.contains(p)).cloned().collect::<Vec<_>>());
+                updates.push(json!({
+                    "id": id,
+                    "current": entry.commit,
+                    "latest": plan.commit,
+                    "approved": plan.listing.is_some(),
+                    "version": plan.listing.map(|l| l.version),
+                    "permissions": permissions,
+                    "newPermissions": added,
+                }));
+            }
             Ok(None) => {}
             Err(error) => failed.push(json!({"id": id, "error": error})),
         }
@@ -369,6 +383,7 @@ fn update_one(cx: &Context, id: &str, old: &Entry, plan: Plan) -> Result<Json, S
     let fetched = fetch(cx, &plan.source, Some(&plan.commit))?;
     let mut validation = manifest::validate(&fetched.dir, cx.version.as_ref());
     validation.reserve(plan.source.repo.as_deref());
+    validation.require_preview(&fetched.dir);
     let (new_id, version) = valid_manifest(&validation)?;
     if new_id != id {
         return Err(format!("the manifest id changed to {new_id}"));
@@ -423,7 +438,9 @@ fn remove(cx: &Context, id: &str, purge: bool, links_only: bool) -> Result<Reply
 
 fn link(cx: &Context, dir: &Path, force: bool) -> Result<Reply, String> {
     let target = fs::canonicalize(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-    let (id, version) = valid_manifest(&manifest::validate(&target, cx.version.as_ref()))?;
+    let mut validation = manifest::validate(&target, cx.version.as_ref());
+    validation.warn_preview(&target);
+    let (id, version) = valid_manifest(&validation)?;
     let _guard = Guard::acquire(&cx.lock)?;
     let mut lock = Lock::load(&cx.lock)?;
     cx.check_free(&lock, &id, force, |e| e.source == "link")?;
@@ -449,7 +466,8 @@ fn link(cx: &Context, dir: &Path, force: bool) -> Result<Reply, String> {
     };
     lock.set(&id, entry.clone());
     lock.save(&cx.lock)?;
-    reply(json!({"installed": cx.entry_json(&id, &entry)}))
+    let warnings: Vec<Json> = validation.warnings.iter().map(manifest::Issue::to_json).collect();
+    reply(json!({"installed": cx.entry_json(&id, &entry), "warnings": warnings}))
 }
 
 impl Context {
@@ -497,11 +515,13 @@ impl Context {
             Some(entry) if !force => {
                 let origin =
                     entry.url.as_deref().unwrap_or(if entry.source == "link" { "a link" } else { "elsewhere" });
-                Err(format!("{id} is already installed from {origin}; use --force to replace it"))
+                Err(format!(
+                    "{id} is already installed from {origin}; remove it first with `serpantinum plugin remove {id}`"
+                ))
             }
             None if !force && fs::symlink_metadata(self.plugins_dir.join(id)).is_ok() => Err(format!(
-                "{id} already exists in {} without being installed; use --force",
-                self.plugins_dir.display()
+                "{} exists without being installed; delete that folder first",
+                self.plugins_dir.join(id).display()
             )),
             _ => Ok(()),
         }

@@ -130,7 +130,9 @@ from, `link` points the plugins directory at a folder being developed, and `vali
 folder. What came from where is recorded in the lock file. Every command prints one JSON object, and
 the directories default to `$XDG_DATA_HOME/serpantinum/plugins`,
 `$XDG_STATE_HOME/serpantinum/plugins.lock.json` and the like. URLs other than GitHub's need
-`--allow-any-host`.
+`--allow-any-host`. A plugin fetched from a repository must have a preview image at its root
+(`preview.png`, `.jpg`, `.jpeg` or `.webp`, at most 5 MiB); `validate` and `link` only warn without
+one.
 
 The marketplace is one registry, `registry.json`, that lists reviewed plugins with the commit that
 was reviewed and revokes bad ones. Only that exact commit counts as approved: everything else is

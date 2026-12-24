@@ -259,7 +259,7 @@ fn check(item: &Json, any_host: bool) -> Result<Listing, String> {
         .ok_or("commit must be 40 lowercase hex digits")?;
     let version = text("version").ok_or("version must be a non-empty string")?;
     text("name").ok_or("name must be a non-empty string")?;
-    for key in ["description", "icon", "homepage", "screenshot", "license", "serpantinum"] {
+    for key in ["description", "icon", "homepage", "preview", "license", "serpantinum"] {
         if map.get(key).is_some_and(|v| !v.is_string()) {
             return Err(format!("{key} must be a string"));
         }

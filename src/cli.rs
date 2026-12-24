@@ -88,7 +88,8 @@ Commands:
                                 Needs no daemon
   plugins list                  Print the installed plugins with their manifests and problems
   plugins validate DIR          Check the plugin in DIR and print the errors and warnings. Exits
-                                with 1 when it is not valid
+                                with 1 when it is not valid. A plugin needs a preview.png, .jpg,
+                                .jpeg or .webp of at most 5 MiB to be installed from a repository
   plugins inspect TARGET        Fetch TARGET into the staging directory and print its manifest,
                                 validation and whether the marketplace approved it. TARGET is a
                                 marketplace plugin id, owner/repo[@REF] or a GitHub URL; REF is

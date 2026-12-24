@@ -1,7 +1,8 @@
 //! The generic checks of `serpantinum-plugin.json` and of the plugin tree around it. What the
 //! manifest's `contributes` holds is the shell's business, so only the files it points to are checked.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use semver::{Version, VersionReq};
@@ -10,6 +11,8 @@ use serde_json::{Map, Value as Json, json};
 /// The file at the root of every plugin
 pub const MANIFEST: &str = "serpantinum-plugin.json";
 const MAX_TREE_BYTES: u64 = 50 * 1024 * 1024;
+const PREVIEWS: &[&str] = &["preview.png", "preview.jpg", "preview.jpeg", "preview.webp"];
+const MAX_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
 const KNOWN_KEYS: &[&str] = &[
     "schema",
     "id",
@@ -23,6 +26,7 @@ const KNOWN_KEYS: &[&str] = &[
     "main",
     "i18n",
     "authors",
+    "tags",
     "serpantinum",
     "permissions",
     "contributes",
@@ -30,6 +34,103 @@ const KNOWN_KEYS: &[&str] = &[
 const CONTRIBUTIONS: &[&str] = &["barModules", "widgets", "windows", "popups", "launcher", "quickActions", "menuItems"];
 const RESERVED_PREFIX: &str = "serpantinum.";
 const RESERVED_OWNER: &str = "ilyamiro";
+/// Names a widget setting cannot use: the shell keeps them for itself, or a face already has them as
+/// an `Item` or `Widget`. It also skips every name that starts with `on` or ends with `Changed`
+const RESERVED_SETTINGS: &[&str] = &[
+    // What the shell stores with a placed widget
+    "id",
+    "wId",
+    "type",
+    "wType",
+    "variant",
+    "wVariant",
+    "x",
+    "y",
+    "wX",
+    "wY",
+    "w",
+    "h",
+    "width",
+    "height",
+    "wWidth",
+    "wHeight",
+    "opacity",
+    "wOpacity",
+    "rotation",
+    "wRotation",
+    "imagePath",
+    "wImagePath",
+    "path",
+    "stretchWidth",
+    "wStretchWidth",
+    "stretchHeight",
+    "wStretchHeight",
+    "offsetX",
+    "offsetY",
+    "anchor",
+    "anchors",
+    "anchorH",
+    "anchorX",
+    "horizontalAnchor",
+    "hAnchor",
+    "anchorHorizontal",
+    "anchorV",
+    "anchorY",
+    "verticalAnchor",
+    "vAnchor",
+    "anchorVertical",
+    "isRemoving",
+    "wProps",
+    // Members of every Item
+    "objectName",
+    "destroyed",
+    "deleteLater",
+    "parent",
+    "data",
+    "resources",
+    "children",
+    "childrenRect",
+    "visibleChildren",
+    "visible",
+    "enabled",
+    "z",
+    "implicitWidth",
+    "implicitHeight",
+    "clip",
+    "focus",
+    "activeFocus",
+    "activeFocusOnTab",
+    "scale",
+    "transform",
+    "transformOrigin",
+    "transformOriginPoint",
+    "state",
+    "states",
+    "transitions",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "horizontalCenter",
+    "verticalCenter",
+    "baseline",
+    "baselineOffset",
+    "smooth",
+    "antialiasing",
+    "layer",
+    "containmentMask",
+    // Members of the SDK's Widget
+    "plugin",
+    "previewMode",
+    "editing",
+    "minWidth",
+    "minHeight",
+    "maxWidth",
+    "maxHeight",
+    "minAspect",
+    "maxAspect",
+    "isRound",
+];
 const FILE_EXTENSIONS: &[&str] = &[".qml", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp"];
 
 /// One thing wrong with a plugin, or worth a second look
@@ -71,6 +172,35 @@ impl Validation {
         map.insert("errors".to_owned(), issues(&self.errors));
         map.insert("warnings".to_owned(), issues(&self.warnings));
         Json::Object(map)
+    }
+
+    /// Warns an author that only the owner's repository can install a reserved id
+    pub fn warn_reserved(&mut self) {
+        if self.id().is_some_and(|id| id.starts_with(RESERVED_PREFIX)) {
+            let message =
+                format!("ids starting with {RESERVED_PREFIX} install only from {RESERVED_OWNER}'s repositories");
+            self.warnings.push(Issue::new("id", message));
+        }
+    }
+
+    /// Refuses a plugin fetched into `dir` that has no usable preview image
+    pub fn require_preview(&mut self, dir: &Path) {
+        if let Err(message) = check_preview(dir) {
+            self.errors.push(Issue::new("preview", message));
+        }
+    }
+
+    /// Warns the author of the plugin in `dir` that it needs a preview image to be published
+    pub fn warn_preview(&mut self, dir: &Path) {
+        if let Err(message) = check_preview(dir) {
+            self.warnings.push(Issue::new("preview", format!("{message}; it is needed to publish")));
+        }
+    }
+
+    /// The manifest's `permissions`
+    pub fn permissions(&self) -> Option<Vec<Json>> {
+        let manifest = self.manifest.as_ref()?;
+        Some(manifest.get("permissions").and_then(Json::as_array).cloned().unwrap_or_default())
     }
 
     /// Refuses a reserved id of a plugin fetched from the GitHub repository `repo`, when it is not
@@ -164,7 +294,7 @@ fn check_fields(map: &Map<String, Json>, root: &Path, host: Option<&Version>, re
             errors.push(Issue::new(key, "must be a string"));
         }
     }
-    for key in ["authors", "permissions"] {
+    for key in ["authors", "permissions", "tags"] {
         match map.get(key) {
             None => {}
             Some(Json::Array(items)) if items.iter().all(Json::is_string) => {}
@@ -202,11 +332,18 @@ fn check_fields(map: &Map<String, Json>, root: &Path, host: Option<&Version>, re
     }
 }
 
-/// Checks the local ids of the known contributions and the settings. Unknown contributions are
+/// Checks the known contributions for everything the shell would silently skip. Unknown ones are
 /// left to the shell
 fn check_contributions(contributes: &Json, errors: &mut Vec<Issue>) {
     for kind in CONTRIBUTIONS {
-        let Some(Json::Array(items)) = contributes.get(kind) else { continue };
+        let items = match contributes.get(kind) {
+            None => continue,
+            Some(Json::Array(items)) => items,
+            Some(_) => {
+                errors.push(Issue::new(format!("contributes.{kind}"), "must be an array"));
+                continue;
+            }
+        };
         let mut seen = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let field = format!("contributes.{kind}[{index}]");
@@ -215,10 +352,18 @@ fn check_contributions(contributes: &Json, errors: &mut Vec<Issue>) {
                 Some(id) if valid_local_id(id) => errors.push(Issue::new(format!("{field}.id"), "is used twice")),
                 _ => errors.push(Issue::new(format!("{field}.id"), "must be lowercase letters, digits, _ or -")),
             }
-            if *kind == "widgets"
-                && let Some(settings) = item.get("settings")
-            {
-                check_settings(&format!("{field}.settings"), settings, errors);
+            match *kind {
+                "barModules" => check_faces(&field, item, "face", errors),
+                "widgets" => {
+                    check_faces(&field, item, "file", errors);
+                    if let Some(settings) = item.get("settings") {
+                        let field = format!("{field}.settings");
+                        check_settings(&field, settings, errors);
+                        check_reserved(&field, settings, errors);
+                    }
+                }
+                "menuItems" => check_action(&field, item, contributes, errors),
+                _ => check_qml(&field, item, "file", true, errors),
             }
         }
     }
@@ -227,6 +372,88 @@ fn check_contributions(contributes: &Json, errors: &mut Vec<Issue>) {
         Some(Json::String(path)) if path.ends_with(".qml") => {}
         Some(settings @ Json::Array(_)) => check_settings("contributes.settings", settings, errors),
         Some(_) => errors.push(Issue::new("contributes.settings", "must be a .qml file or an array")),
+    }
+}
+
+/// `item[key]` must name a `.qml` file, and may be absent only when it is not `required`
+fn check_qml(field: &str, item: &Json, key: &str, required: bool, errors: &mut Vec<Issue>) {
+    match item.get(key) {
+        None if !required => {}
+        Some(Json::String(path)) if path.ends_with(".qml") => {}
+        _ => errors.push(Issue::new(format!("{field}.{key}"), "must be a .qml file")),
+    }
+}
+
+/// A bar module or a widget needs `key` or variants that have it, and `defaultVariant` must be one of
+/// them. A widget with no variants has the one the shell calls `default`
+fn check_faces(field: &str, item: &Json, key: &str, errors: &mut Vec<Issue>) {
+    let variants = item.get("variants").filter(|v| !v.is_null());
+    let bar = key == "face";
+    check_qml(field, item, key, variants.is_none(), errors);
+    let names: Vec<&str> = match variants {
+        None if bar => Vec::new(),
+        None => vec!["default"],
+        Some(Json::Object(map)) => {
+            for (name, variant) in map {
+                let field = format!("{field}.variants.{name}");
+                if !valid_local_id(name) {
+                    errors.push(Issue::new(field.clone(), "must be named with lowercase letters, digits, _ or -"));
+                }
+                check_qml(&field, variant, key, true, errors);
+            }
+            if map.is_empty() && !(bar && item.get(key).is_some()) {
+                errors.push(Issue::new(format!("{field}.variants"), "must not be empty"));
+            }
+            map.keys().map(String::as_str).collect()
+        }
+        Some(_) => {
+            errors.push(Issue::new(format!("{field}.variants"), "must be an object"));
+            return;
+        }
+    };
+    if let Some(default) = item.get("defaultVariant")
+        && !default.as_str().is_some_and(|d| names.contains(&d))
+    {
+        errors.push(Issue::new(format!("{field}.defaultVariant"), "must name one of the variants"));
+    }
+}
+
+/// A menu item does one thing: an IPC call, or opening a window or popup the plugin declares
+fn check_action(field: &str, item: &Json, contributes: &Json, errors: &mut Vec<Issue>) {
+    let action = item.get("action");
+    let kinds: Vec<(&str, &str)> = ["ipc", "window", "popup"]
+        .into_iter()
+        .filter_map(|kind| Some((kind, action?.get(kind)?.as_str().filter(|v| !v.is_empty())?)))
+        .collect();
+    let [(kind, target)] = kinds[..] else {
+        errors.push(Issue::new(format!("{field}.action"), "must have exactly one of ipc, window or popup"));
+        return;
+    };
+    if kind == "ipc" {
+        if action.and_then(|a| a.get("args")).is_some_and(|args| !args.is_array()) {
+            errors.push(Issue::new(format!("{field}.action.args"), "must be an array"));
+        }
+        return;
+    }
+    let declared = contributes.get(format!("{kind}s")).and_then(Json::as_array);
+    if !declared.is_some_and(|items| items.iter().any(|i| i["id"] == target)) {
+        errors.push(Issue::new(format!("{field}.action.{kind}"), format!("the plugin has no {kind} {target}")));
+    }
+}
+
+/// A widget setting reaches the face as a property of its name, so the name must be free for one
+fn check_reserved(field: &str, settings: &Json, errors: &mut Vec<Issue>) {
+    let Json::Array(items) = settings else { return };
+    for (index, item) in items.iter().enumerate() {
+        let Some(key) = item.get("key").and_then(Json::as_str).filter(|key| valid_key(key)) else { continue };
+        let message = if RESERVED_SETTINGS.contains(&key) || key.starts_with("on") || key.ends_with("Changed") {
+            "is a name the shell reserves"
+        } else if key.starts_with(|c: char| c.is_ascii_uppercase()) {
+            "must start with a lowercase letter"
+        } else {
+            continue;
+        };
+        errors.push(Issue::new(format!("{field}[{index}].key"), message));
     }
 }
 
@@ -352,6 +579,28 @@ fn check_contributed_files(root: &Path, field: &str, value: &Json, errors: &mut 
         }
         _ => {}
     }
+}
+
+/// The first of the preview files that exists must be a small enough image
+fn check_preview(root: &Path) -> Result<(), String> {
+    let (name, meta) = PREVIEWS
+        .iter()
+        .find_map(|name| Some((name, fs::symlink_metadata(root.join(name)).ok()?)))
+        .ok_or_else(|| format!("there is no {}", PREVIEWS.join(", ")))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err(format!("{name} is bigger than 5 MiB"));
+    }
+    let mut head = Vec::new();
+    File::open(root.join(name))
+        .and_then(|file| file.take(12).read_to_end(&mut head))
+        .map_err(|e| format!("cannot read {name}: {e}"))?;
+    let png = head.starts_with(b"\x89PNG\r\n\x1a\n");
+    let jpeg = head.starts_with(b"\xff\xd8\xff");
+    let webp = head.starts_with(b"RIFF") && head.get(8..) == Some(b"WEBP".as_slice());
+    if png || jpeg || webp { Ok(()) } else { Err(format!("{name} is not a PNG, JPEG or WebP image")) }
 }
 
 /// Looks for links leading out of `root`, a `.gitmodules` file and a tree that is too big

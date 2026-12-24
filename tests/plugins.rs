@@ -216,6 +216,7 @@ fn every_manifest_rule_is_enforced() {
         ("description", Box::new(|m| m["description"] = json!(5))),
         ("license", Box::new(|m| m["license"] = json!([]))),
         ("authors", Box::new(|m| m["authors"] = json!([1]))),
+        ("tags", Box::new(|m| m["tags"] = json!("music"))),
         ("permissions", Box::new(|m| m["permissions"] = json!("media"))),
         ("contributes", Box::new(|m| m["contributes"] = json!([]))),
         ("serpantinum", Box::new(|m| m["serpantinum"] = json!("not a requirement"))),
@@ -463,7 +464,7 @@ fn an_id_from_another_repository_needs_force() {
     two.version("2.0.0");
     env.ok(&["install", &one.url()]);
     let error = env.fails(&["install", &two.url()]);
-    assert!(error.contains("already installed") && error.contains("--force"), "{error}");
+    assert!(error.contains("already installed") && error.contains("serpantinum plugin remove test.sample"), "{error}");
     assert_eq!(env.lock()["plugins"][ID]["url"], one.url());
     assert_eq!(read_manifest(&env.plugin_dir().join(ID))["version"], "1.0.0");
 
@@ -479,7 +480,7 @@ fn an_id_installed_as_a_link_or_by_hand_needs_force() {
     repo.version("1.0.0");
     let source = env.copy_of_fixture("dev");
     env.ok(&["link", source.to_str().unwrap()]);
-    assert!(env.fails(&["install", &repo.url()]).contains("--force"));
+    assert!(env.fails(&["install", &repo.url()]).contains("serpantinum plugin remove test.sample"));
     let forced = env.ok(&["install", &repo.url(), "--force"]);
     assert_eq!(forced["installed"]["source"], "url");
     assert!(!fs::symlink_metadata(env.plugin_dir().join(ID)).unwrap().is_symlink());
@@ -487,7 +488,7 @@ fn an_id_installed_as_a_link_or_by_hand_needs_force() {
 
     let env = Env::new();
     copy_tree(&fixture(), &env.plugin_dir().join(ID));
-    assert!(env.fails(&["install", &repo.url()]).contains("--force"));
+    assert!(env.fails(&["install", &repo.url()]).contains("delete that folder"));
     env.ok(&["install", &repo.url(), "--force"]);
 }
 
@@ -500,7 +501,8 @@ fn update_check_reports_a_new_commit() {
     assert_eq!(env.ok(&["update", "--check"]), none_to_update());
     let second = repo.version("1.1.0");
     let out = env.ok(&["update", "--check"]);
-    let update = json!({"id": ID, "current": first, "latest": second, "approved": false, "version": null});
+    let update = json!({"id": ID, "current": first, "latest": second, "approved": false, "version": null,
+        "permissions": null, "newPermissions": null});
     assert_eq!(out, json!({"updates": [update], "failed": []}));
     assert_eq!(env.ok(&["update", "--check", ID]), out);
     assert!(env.fails(&["update", "--check", "other.id"]).contains("not installed"));
@@ -633,7 +635,7 @@ fn unlink_refuses_an_installed_plugin_and_link_refuses_an_invalid_one() {
     assert!(env.plugin_dir().join(ID).join("Main.qml").is_file());
 
     let dev = env.copy_of_fixture("dev");
-    assert!(env.fails(&["link", dev.to_str().unwrap()]).contains("--force"));
+    assert!(env.fails(&["link", dev.to_str().unwrap()]).contains("serpantinum plugin remove"));
     env.ok(&["link", dev.to_str().unwrap(), "--force"]);
     assert_eq!(env.lock()["plugins"][ID]["source"], "link");
 
@@ -935,7 +937,8 @@ fn an_approved_plugin_follows_the_registry() {
     assert_eq!(env.ok(&["update", "--check"]), none_to_update());
 
     env.list_at(&repo, &second, "1.1.0");
-    let update = json!({"id": ID, "current": first, "latest": second, "approved": true, "version": "1.1.0"});
+    let update = json!({"id": ID, "current": first, "latest": second, "approved": true, "version": "1.1.0",
+        "permissions": [], "newPermissions": []});
     assert_eq!(env.ok(&["update", "--check"]), json!({"updates": [update], "failed": []}));
     assert!(error_of(&env.ok(&["update", ID, "--commit", &first])).contains("follows the marketplace"));
     let out = env.ok(&["update"]);
@@ -975,7 +978,8 @@ fn an_unchecked_install_becomes_approved_when_it_is_listed() {
     env.ok(&["install", &format!("{}@main", repo.url())]);
 
     env.list_at(&repo, &first, "1.0.0");
-    let update = json!({"id": ID, "current": first, "latest": first, "approved": true, "version": "1.0.0"});
+    let update = json!({"id": ID, "current": first, "latest": first, "approved": true, "version": "1.0.0",
+        "permissions": [], "newPermissions": []});
     assert_eq!(env.ok(&["update", "--check"])["updates"], json!([update]));
     assert_eq!(env.ok(&["update"])["updated"][0]["approved"], true);
     assert_eq!(env.ok(&["update", "--check"]), none_to_update());
@@ -999,7 +1003,7 @@ fn an_approved_install_over_another_repository_needs_force() {
     let commit = two.version("2.0.0");
     env.ok(&["install", &one.url()]);
     env.list_at(&two, &commit, "2.0.0");
-    assert!(env.fails(&["install", ID]).contains("--force"));
+    assert!(env.fails(&["install", ID]).contains("serpantinum plugin remove"));
     assert_eq!(env.ok(&["update", "--check"]), none_to_update());
     assert_eq!(env.ok(&["install", ID, "--force"])["installed"]["approved"], true);
 }
@@ -1040,7 +1044,8 @@ fn reserved_ids_are_refused() {
     assert!(env.fails(&["install", &repo.url()]).contains("reserved"));
     assert_eq!(env.ok(&["inspect", &repo.url()])["validation"]["ok"], false);
     let dir = mutated(&env, |m| m["id"] = json!("serpantinum.sample"));
-    assert_eq!(env.validate(&dir, &[]).1, 0);
+    let (report, code) = env.validate(&dir, &[]);
+    assert_eq!((code, report["warnings"][0]["field"].clone()), (0, json!("id")), "{report}");
     env.ok(&["link", dir.to_str().unwrap()]);
 }
 
@@ -1056,6 +1061,7 @@ fn local_ids_and_settings_are_checked() {
     let dir = mutated(&env, |m| {
         m["contributes"]["settings"] = settings.clone();
         m["contributes"]["widgets"][0]["settings"] = settings.clone();
+        m["contributes"]["widgets"][0]["settings"][0]["key"] = json!("shown");
         m["contributes"]["somethingNew"] = json!([{"id": "Any"}]);
     });
     let (report, code) = env.validate(&dir, &[]);
@@ -1096,6 +1102,194 @@ fn local_ids_and_settings_are_checked() {
         let (report, code) = env.validate(&dir, &[]);
         assert!(code == 1 && error_fields(&report).contains(&field.to_owned()), "{field}: {report}");
     }
+}
+
+#[test]
+fn an_update_names_the_permissions_it_adds() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.list_at(&repo, &first, "1.0.0");
+    env.ok(&["install", ID]);
+    let second = repo.version("1.1.0");
+    let mut entry = listing(ID, &repo.url(), &second, "1.1.0");
+    entry["permissions"] = json!(["media", "network"]);
+    env.registry(json!([entry]), json!([]));
+    let update = env.ok(&["update", "--check"])["updates"][0].clone();
+    assert_eq!(update["permissions"], json!(["media", "network"]));
+    assert_eq!(update["newPermissions"], json!(["network"]));
+
+    fs::remove_file(env.plugin_dir().join(ID).join("serpantinum-plugin.json")).unwrap();
+    let update = env.ok(&["update", "--check"])["updates"][0].clone();
+    assert_eq!(update["newPermissions"], Value::Null);
+}
+
+#[test]
+fn what_the_shell_would_skip_is_an_error() {
+    let cases: Vec<(&str, Edit)> = vec![
+        ("contributes.barModules", Box::new(|m| m["contributes"]["barModules"] = json!({}))),
+        ("contributes.barModules[0].face", Box::new(|m| m["contributes"]["barModules"] = json!([{"id": "a"}]))),
+        ("contributes.barModules[0].face", Box::new(|m| m["contributes"]["barModules"][0]["face"] = json!("icon.svg"))),
+        (
+            "contributes.barModules[0].variants.pill.face",
+            Box::new(|m| m["contributes"]["barModules"][0]["variants"]["pill"] = json!({})),
+        ),
+        (
+            "contributes.barModules[0].variants.Big",
+            Box::new(|m| m["contributes"]["barModules"][0]["variants"]["Big"] = json!({"face": "ui/BarPill.qml"})),
+        ),
+        (
+            "contributes.barModules[0].defaultVariant",
+            Box::new(|m| m["contributes"]["barModules"][0]["defaultVariant"] = json!("gone")),
+        ),
+        ("contributes.widgets[0].file", Box::new(|m| m["contributes"]["widgets"] = json!([{"id": "a"}]))),
+        ("contributes.widgets[0].variants", Box::new(|m| m["contributes"]["widgets"][0]["variants"] = json!({}))),
+        ("contributes.widgets[0].variants", Box::new(|m| m["contributes"]["widgets"][0]["variants"] = json!([]))),
+        (
+            "contributes.widgets[0].variants.ring.file",
+            Box::new(|m| m["contributes"]["widgets"][0]["variants"]["ring"]["file"] = json!("icon.svg")),
+        ),
+        (
+            "contributes.widgets[0].defaultVariant",
+            Box::new(|m| m["contributes"]["widgets"][0]["defaultVariant"] = json!("default")),
+        ),
+        ("contributes.windows[0].file", Box::new(|m| m["contributes"]["windows"] = json!([{"id": "a"}]))),
+        ("contributes.popups[0].file", Box::new(|m| m["contributes"]["popups"] = json!([{"id": "a"}]))),
+        ("contributes.launcher[0].file", Box::new(|m| m["contributes"]["launcher"] = json!([{"id": "a"}]))),
+        ("contributes.quickActions[0].file", Box::new(|m| m["contributes"]["quickActions"] = json!([{"id": "a"}]))),
+    ];
+    let menu = |action: Value| -> Edit {
+        Box::new(move |m| m["contributes"]["menuItems"] = json!([{"id": "a", "action": action}]))
+    };
+    let actions = [
+        ("contributes.menuItems[0].action", menu(json!({}))),
+        ("contributes.menuItems[0].action", menu(json!({"ipc": ""}))),
+        ("contributes.menuItems[0].action", menu(json!({"ipc": "a", "window": "panel"}))),
+        ("contributes.menuItems[0].action.window", menu(json!({"window": "gone"}))),
+        ("contributes.menuItems[0].action.popup", menu(json!({"popup": "panel"}))),
+        ("contributes.menuItems[0].action.args", menu(json!({"ipc": "a", "args": "b"}))),
+    ];
+    for (field, edit) in cases.into_iter().chain(actions) {
+        let env = Env::new();
+        let dir = mutated(&env, edit);
+        let (report, code) = env.validate(&dir, &[]);
+        assert!(code == 1 && error_fields(&report).contains(&field.to_owned()), "{field}: {report}");
+    }
+
+    let env = Env::new();
+    let dir = mutated(&env, |m| {
+        m["contributes"]["widgets"] = json!([{"id": "a", "file": "WidgetRing.qml", "defaultVariant": "default"}]);
+        m["contributes"]["menuItems"] = json!([
+            {"id": "a", "action": {"window": "panel"}},
+            {"id": "b", "action": {"ipc": "go", "args": []}}
+        ]);
+    });
+    let (report, code) = env.validate(&dir, &[]);
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn widget_settings_cannot_take_reserved_names() {
+    let setting = |key: &str| json!([{"key": key, "type": "text", "label": "L", "default": ""}]);
+    let names =
+        ["id", "width", "anchors", "state", "plugin", "variant", "isRound", "onClick", "online", "textChanged", "Big"];
+    for name in names {
+        let env = Env::new();
+        let dir = mutated(&env, |m| m["contributes"]["widgets"][0]["settings"] = setting(name));
+        let (report, code) = env.validate(&dir, &[]);
+        let field = "contributes.widgets[0].settings[0].key".to_owned();
+        assert!(code == 1 && error_fields(&report).contains(&field), "{name}: {report}");
+    }
+    let env = Env::new();
+    let dir = mutated(&env, |m| {
+        m["contributes"]["settings"] = setting("width");
+        m["contributes"]["widgets"][0]["settings"] = setting("color");
+    });
+    let (report, code) = env.validate(&dir, &[]);
+    assert_eq!(code, 0, "{report}");
+}
+
+fn preview_issues(report: &Value, list: &str) -> Vec<String> {
+    let issues = report[list].as_array().unwrap().iter().filter(|i| i["field"] == "preview");
+    issues.map(|i| i["message"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn a_preview_is_required_of_repositories_and_advised_to_authors() {
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut big = png.clone();
+    big.resize(5 * 1024 * 1024 + 1, 0);
+    let cases: Vec<(&str, Option<&str>, Vec<u8>, Option<&str>)> = vec![
+        ("missing", None, Vec::new(), Some("there is no preview.png")),
+        ("content", Some("preview.png"), b"<svg/>".to_vec(), Some("is not a PNG, JPEG or WebP image")),
+        ("large", Some("preview.png"), big, Some("is bigger than 5 MiB")),
+        ("png", Some("preview.png"), png, None),
+        ("jpg", Some("preview.jpg"), b"\xff\xd8\xff\xe0".to_vec(), None),
+        ("jpeg", Some("preview.jpeg"), b"\xff\xd8\xff\xe1".to_vec(), None),
+        ("webp", Some("preview.webp"), b"RIFF\0\0\0\0WEBPVP8 ".to_vec(), None),
+    ];
+    for (case, name, bytes, problem) in cases {
+        let env = Env::new();
+        let dir = env.copy_of_fixture("subject");
+        fs::remove_file(dir.join("preview.png")).unwrap();
+        if let Some(name) = name {
+            fs::write(dir.join(name), &bytes).unwrap();
+        }
+        let (report, code) = env.validate(&dir, &[]);
+        assert_eq!((code, preview_issues(&report, "errors").len()), (0, 0), "{case}: {report}");
+        let warnings = preview_issues(&report, "warnings");
+        let linked = env.ok(&["link", dir.to_str().unwrap()]);
+        assert_eq!(preview_issues(&linked, "warnings"), warnings, "{case}");
+        assert_eq!(linked["installed"]["problems"], json!([]), "{case}");
+        match problem {
+            Some(problem) => {
+                assert!(warnings[0].contains(problem) && warnings[0].contains("needed to publish"), "{warnings:?}")
+            }
+            None => assert!(warnings.is_empty(), "{case}: {warnings:?}"),
+        }
+
+        let repo = env.repo("sample");
+        repo.version("1.0.0");
+        fs::remove_file(repo.work.join("preview.png")).unwrap();
+        if let Some(name) = name {
+            fs::write(repo.work.join(name), &bytes).unwrap();
+        }
+        git(&repo.work, &["add", "-A"]);
+        git(&repo.work, &["commit", "--quiet", "--allow-empty", "-m", "x"]);
+        git(&repo.work, &["push", "--quiet", "origin", "main"]);
+        let seen = env.ok(&["inspect", &repo.url()]);
+        assert_eq!(preview_issues(&seen["validation"], "errors").len(), usize::from(problem.is_some()), "{case}");
+        match problem {
+            Some(problem) => {
+                let error = env.fails(&["install", &repo.url(), "--force"]);
+                assert!(error.contains("preview") && error.contains(problem), "{case}: {error}");
+            }
+            None => assert_eq!(env.ok(&["install", &repo.url(), "--force"])["installed"]["source"], "url"),
+        }
+    }
+}
+
+#[test]
+fn a_linked_preview_does_not_count() {
+    let env = Env::new();
+    let dir = env.copy_of_fixture("subject");
+    fs::rename(dir.join("preview.png"), dir.join("shot.png")).unwrap();
+    symlink("shot.png", dir.join("preview.png")).unwrap();
+    let warnings = preview_issues(&env.validate(&dir, &[]).0, "warnings");
+    assert!(warnings[0].contains("not a regular file"), "{warnings:?}");
+}
+
+#[test]
+fn an_update_without_a_preview_is_not_installed() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.ok(&["install", &format!("{}@main", repo.url())]);
+    fs::remove_file(repo.work.join("preview.png")).unwrap();
+    git(&repo.work, &["commit", "--quiet", "-am", "x"]);
+    git(&repo.work, &["push", "--quiet", "origin", "main"]);
+    assert!(error_of(&env.ok(&["update", ID])).contains("preview"));
+    assert_eq!(env.lock()["plugins"][ID]["commit"], first);
 }
 
 #[test]
