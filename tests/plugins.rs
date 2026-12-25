@@ -1037,6 +1037,19 @@ fn revoked_plugins_are_reported_and_refused() {
 }
 
 #[test]
+fn a_plugin_that_was_removed_from_the_registry_and_revoked_says_so() {
+    let env = Env::new();
+    let repo = env.repo("sample");
+    let first = repo.version("1.0.0");
+    env.list_at(&repo, &first, "1.0.0");
+    env.ok(&["install", ID]);
+    env.registry(json!([]), json!([{"id": ID, "commit": null, "reason": "Steals passwords"}]));
+    assert!(env.fails(&["install", ID]).contains("Steals passwords"));
+    assert!(error_of(&env.ok(&["update", "--check", ID])).contains("Steals passwords"));
+    assert_eq!(env.ok(&["update", "--check"]), none_to_update());
+}
+
+#[test]
 fn reserved_ids_are_refused() {
     let env = Env::new();
     let repo = env.repo("sample");

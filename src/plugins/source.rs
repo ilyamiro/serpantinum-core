@@ -30,7 +30,7 @@ impl Source {
                 return Self::github(path, reference);
             }
             if !any_host {
-                return Err(format!("{text} needs --allow-any-host"));
+                return Err(format!("only GitHub repositories are accepted without --allow-any-host: {text}"));
             }
             return Ok(Source { kind: "url", repo: None, url: format!("{scheme}://{location}"), reference });
         }

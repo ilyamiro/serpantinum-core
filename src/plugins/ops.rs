@@ -119,7 +119,10 @@ fn resolve(cx: &Context, text: &str) -> Result<(Target, Registry), String> {
             let why = registry.error.as_deref().unwrap_or_default();
             return Err(format!("the marketplace is unavailable: {why}"));
         }
-        let listing = registry.by_id(text).cloned().ok_or_else(|| format!("{text} is not in the marketplace"))?;
+        let Some(listing) = registry.by_id(text).cloned() else {
+            refuse_revoked(text, revocation(&registry.revoked(cx), text, None))?;
+            return Err(format!("{text} is not in the marketplace"));
+        };
         let source = Source::parse(&listing.repo, cx.any_host)?;
         return Ok((Target { source, listed: Some(listing) }, registry));
     }
@@ -302,6 +305,21 @@ fn plan(
     Ok(Some(Plan { source, commit, listing }))
 }
 
+/// The plan, or why the plugin is revoked when it was asked for by name and has no update
+fn unless_revoked(
+    cx: &Context,
+    registry: &Registry,
+    ids: &[String],
+    id: &str,
+    entry: &Entry,
+    plan: Option<Plan>,
+) -> Result<Option<Plan>, String> {
+    if plan.is_none() && !ids.is_empty() {
+        refuse_revoked(id, revocation(&registry.revoked(cx), id, entry.commit.as_deref()))?;
+    }
+    Ok(plan)
+}
+
 /// The registry, loaded only when an installed plugin could be in it
 fn registry_for(cx: &Context, lock: &Lock) -> Registry {
     if lock.plugins.iter().any(|(_, e)| matches!(e.source.as_str(), "github" | "url")) {
@@ -326,7 +344,8 @@ fn update_check(cx: &Context, ids: &[String]) -> Result<Reply, String> {
     let checkable = |id: &str, e: &Entry| followed(&registry, id, e).is_some() || updatable(e);
     let (mut updates, mut failed) = (Vec::new(), Vec::new());
     for (id, entry) in selected(&lock, ids, checkable)?.iter().filter(|(id, e)| checkable(id, e)) {
-        match plan(cx, &registry, id, entry, None) {
+        let planned = plan(cx, &registry, id, entry, None);
+        match planned.and_then(|plan| unless_revoked(cx, &registry, ids, id, entry, plan)) {
             Ok(Some(plan)) => {
                 let permissions =
                     plan.listing.as_ref().map(|l| l.json["permissions"].as_array().cloned().unwrap_or_default());
@@ -363,11 +382,8 @@ fn update(cx: &Context, ids: &[String], commit: Option<&str>, approved: bool) ->
         } else {
             plan(cx, &registry, &id, &entry, commit)
         };
-        let result = match planned {
+        let result = match planned.and_then(|plan| unless_revoked(cx, &registry, ids, &id, &entry, plan)) {
             Ok(Some(plan)) => update_one(cx, &id, &entry, plan).map(Some),
-            Ok(None) if !ids.is_empty() => {
-                refuse_revoked(&id, revocation(&registry.revoked(cx), &id, entry.commit.as_deref())).map(|()| None)
-            }
             other => other.map(|_| None),
         };
         match result {
