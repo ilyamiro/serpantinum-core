@@ -1,3 +1,12 @@
+### 0.13.0
+
+- fix(plugins): say why a revoked plugin cannot be installed or updated, and explain refused hosts
+- chore: name the preview test case type
+- feat: stricter plugin manifests, required preview image and new permissions in update checks
+- feat: install marketplace plugins at their reviewed commit
+- chore: Nix package installs the v0.12.0 release binary
+- feat: add plugins commands to install, update, link and browse shell plugins from git
+
 ### 0.12.0
 
 - feat(keymap): print the keyboard layouts, variants and options in use
