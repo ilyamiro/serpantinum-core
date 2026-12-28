@@ -17,6 +17,8 @@ mod monitors;
 mod network;
 mod notify;
 mod plugins;
+mod prayer;
+mod prayer_feed;
 mod presets;
 mod screentime;
 mod sysinfo;
@@ -135,6 +137,11 @@ fn run() -> Result<Outcome, String> {
 
     {
         let feed = screentime.clone();
+        std::thread::spawn(move || feed.run());
+    }
+
+    {
+        let feed = prayer_feed::PrayerFeed::new();
         std::thread::spawn(move || feed.run());
     }
 

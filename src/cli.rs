@@ -28,7 +28,9 @@ use crate::dbus::{
     LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH,
     SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
-use crate::{claim, keymap, launcher, lyrics, monitors, notify, plugins, presets, screentime, system, wallpaper};
+use crate::{
+    claim, keymap, launcher, lyrics, monitors, notify, plugins, prayer, presets, screentime, system, wallpaper,
+};
 
 pub const USAGE: &str = "\
 Usage: serpantinum-core [COMMAND]
@@ -52,6 +54,11 @@ Commands:
   watch brightness              Print the brightness in percent and its backend now and on every change
   watch network                 Print NetworkManager's connectivity and every interface's first IPv4
                                 address and Wi-Fi frequency in MHz now and on every change
+  watch prayer [OPTIONS]        Print a prayer times snapshot now and whenever the local date rolls
+                                over. Options: --latitude LAT --longitude LON, --timezone TZ,
+                                --method METHOD and --madhab MADHAB (shafi or hanafi). Needs no daemon
+  prayer [OPTIONS]              Print one prayer times snapshot and exit, taking the same options as
+                                watch prayer. Needs no daemon
   watch clipboard               Keep the clipboard history of the Wayland compositor in
                                 WAYLAND_DISPLAY while running, and print its revision and the
                                 protocol followed now and whenever the history changes
@@ -273,7 +280,21 @@ fn command(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let (positional, options) = options(args)?;
-    if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {
+    if let Some(name) = options.keys().find(|n| {
+        !matches!(
+            **n,
+            "interval"
+                | "count"
+                | "cache-dir"
+                | "app"
+                | "db-dir"
+                | "latitude"
+                | "longitude"
+                | "timezone"
+                | "method"
+                | "madhab"
+        )
+    }) {
         return Err(usage(format!("unknown option --{name}")));
     }
     match positional.as_slice() {
@@ -305,6 +326,8 @@ fn command(args: &[String]) -> Result<()> {
         ["watch", "compositor"] => watch(COMPOSITOR_PATH, COMPOSITOR_INTERFACE, Lease::Session),
         ["watch", "brightness"] => watch(BRIGHTNESS_PATH, BRIGHTNESS_INTERFACE, Lease::Plain),
         ["watch", "network"] => watch(NETWORK_PATH, NETWORK_INTERFACE, Lease::Plain),
+        ["prayer"] => prayer_once(prayer_settings(&options)?),
+        ["watch", "prayer"] => watch_prayer(prayer_settings(&options)?),
         ["watch", "clipboard"] => {
             // The watcher holds the lease that records the clipboard, so it goes with the shell
             // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
@@ -399,6 +422,50 @@ fn plugins_command(args: &[String]) -> Result<()> {
     let reply = plugins::run(&request).map_err(failed)?;
     print(&reply.json.to_string());
     if reply.ok { Ok(()) } else { Err(failed("the plugin is not valid")) }
+}
+
+fn prayer_settings(options: &HashMap<&str, &str>) -> Result<prayer::PrayerSettings> {
+    let coordinate =
+        |name: &str| options.get(name).map_or(prayer::Coordinate::Missing, |value| prayer::Coordinate::parse(value));
+    let calculation_method = match options.get("method") {
+        Some(text) => prayer::CalculationMethod::parse(text)
+            .ok_or_else(|| usage(format!("unknown calculation method: {text}")))?,
+        None => prayer::CalculationMethod::MuslimWorldLeague,
+    };
+    let madhab = match options.get("madhab") {
+        Some(text) => prayer::Madhab::parse(text).ok_or_else(|| usage(format!("unknown madhab: {text}")))?,
+        None => prayer::Madhab::Shafi,
+    };
+    let timezone = options.get("timezone").map(|text| text.trim()).filter(|text| !text.is_empty()).map(str::to_owned);
+    Ok(prayer::PrayerSettings {
+        enabled: false,
+        latitude: coordinate("latitude"),
+        longitude: coordinate("longitude"),
+        timezone,
+        calculation_method,
+        madhab,
+        notification_offset_minutes: prayer::DEFAULT_NOTIFICATION_OFFSET_MINUTES,
+    })
+}
+
+fn prayer_once(settings: prayer::PrayerSettings) -> Result<()> {
+    print(&prayer::snapshot_now(&settings).to_string());
+    Ok(())
+}
+
+/// Prints a snapshot now and again whenever the local date changes, so the shell always has the
+/// schedule for the current local day without watching the settings file itself.
+fn watch_prayer(settings: prayer::PrayerSettings) -> Result<()> {
+    let mut printed = None;
+    loop {
+        let now = chrono::Utc::now();
+        let date = prayer::local_date(&settings, now);
+        if printed != Some(date) {
+            print(&prayer::snapshot(&settings, now).to_string());
+            printed = Some(date);
+        }
+        sleep(Duration::from_secs(1));
+    }
 }
 
 fn connect() -> Result<Connection> {
@@ -1019,5 +1086,43 @@ mod tests {
         let (windows, name) = (Value::from(r#"[{"id":1}]"#), Value::from("[sway]"));
         merge(&mut state, [("Windows", &windows), ("Name", &name)]);
         assert_eq!(Json::Object(state).to_string(), r#"{"windows":[{"id":1}],"name":"[sway]"}"#);
+    }
+
+    #[test]
+    fn prayer_options_build_settings() {
+        let options = HashMap::from([
+            ("latitude", "23.8103"),
+            ("longitude", "90.4125"),
+            ("timezone", "Asia/Dhaka"),
+            ("method", "karachi"),
+            ("madhab", "hanafi"),
+        ]);
+        let settings = prayer_settings(&options).unwrap();
+        assert_eq!(settings.latitude, crate::prayer::Coordinate::Valid(23.8103));
+        assert_eq!(settings.longitude, crate::prayer::Coordinate::Valid(90.4125));
+        assert_eq!(settings.timezone.as_deref(), Some("Asia/Dhaka"));
+        assert_eq!(settings.calculation_method, crate::prayer::CalculationMethod::Karachi);
+        assert_eq!(settings.madhab, crate::prayer::Madhab::Hanafi);
+        assert_eq!(settings.notification_offset_minutes, 10);
+
+        let defaults = prayer_settings(&HashMap::new()).unwrap();
+        assert_eq!(defaults, crate::prayer::PrayerSettings::default());
+
+        let empty_timezone = HashMap::from([("timezone", "")]);
+        assert_eq!(prayer_settings(&empty_timezone).unwrap().timezone, None);
+
+        let bad_coordinate = HashMap::from([("latitude", "north")]);
+        assert_eq!(prayer_settings(&bad_coordinate).unwrap().latitude, crate::prayer::Coordinate::Invalid);
+    }
+
+    #[test]
+    fn prayer_options_reject_invalid_enums() {
+        for (name, message) in [("method", "unknown calculation method"), ("madhab", "unknown madhab")] {
+            let options = HashMap::from([(name, "other")]);
+            match prayer_settings(&options) {
+                Err(Error::Usage(reason)) => assert!(reason.contains(message), "{reason}"),
+                other => panic!("expected a usage error, got {other:?}"),
+            }
+        }
     }
 }
