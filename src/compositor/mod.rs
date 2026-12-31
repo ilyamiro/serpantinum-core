@@ -1,11 +1,13 @@
 //! Workspaces, windows and the keyboard layout of the running compositor, followed over its own
-//! socket while someone watches. Sway, Niri, Mango and Umbriel are served; of Hyprland, which the
-//! shell reads natively, only the focused window is followed, for screen time.
+//! socket while someone watches. Sway, Niri, Mango and Umbriel are served, and KWin, which has no
+//! socket, through a script; of Hyprland, which the shell reads natively, only the focused window is
+//! followed, for screen time.
 //!
 //! The daemon may outlive a login, so it does not trust its own environment: every watcher passes
 //! the variables that locate its compositor, and the latest one wins.
 
 pub mod hyprland;
+pub mod kwin;
 pub mod mango;
 pub mod niri;
 pub mod sway;
@@ -70,6 +72,8 @@ impl Session {
             "sway"
         } else if found("HYPRLAND_INSTANCE_SIGNATURE", "hyprland") {
             "hyprland"
+        } else if desktop.contains("kde") || desktop.contains("plasma") {
+            "kwin"
         } else {
             "unknown"
         }
@@ -119,6 +123,7 @@ pub fn connect(session: &Session) -> Option<io::Result<Box<dyn Adapter>>> {
         "mango" => mango::Mango::connect(session).map(|a| Box::new(a) as Box<dyn Adapter>),
         "umbriel" => umbriel::Umbriel::connect(session).map(|a| Box::new(a) as Box<dyn Adapter>),
         "hyprland" => hyprland::Hyprland::connect(session).map(|a| Box::new(a) as Box<dyn Adapter>),
+        "kwin" => kwin::KWin::connect(session).map(|a| Box::new(a) as Box<dyn Adapter>),
         _ => return None,
     };
     Some(adapter)
@@ -272,6 +277,8 @@ mod tests {
         assert_eq!(session(&[("NIRI_SOCKET", "/n"), ("UMBRIEL_SOCKET", "/u")]).compositor(), "niri");
         assert_eq!(session(&[("UMBRIEL_SOCKET", "/u"), ("SWAYSOCK", "/s")]).compositor(), "umbriel");
         assert_eq!(session(&[("HYPRLAND_INSTANCE_SIGNATURE", "x")]).compositor(), "hyprland");
+        assert_eq!(session(&[("XDG_CURRENT_DESKTOP", "KDE")]).compositor(), "kwin");
+        assert_eq!(session(&[("DESKTOP_SESSION", "plasma")]).compositor(), "kwin");
         assert_eq!(session(&[("SWAYSOCK", "")]).compositor(), "unknown");
         assert_eq!(session(&[("HOME", "/root")]).vars().len(), 0);
     }
