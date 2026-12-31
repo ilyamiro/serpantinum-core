@@ -1,3 +1,8 @@
+### 0.13.6
+
+- fix(plugins): reject lockScreen as the key of a widget setting
+- chore: Nix package installs the v0.13.5 release binary
+
 ### 0.13.5
 
 - test(brightness): let another process write the fake ddcutil, so it can always be run
