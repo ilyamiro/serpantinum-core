@@ -181,6 +181,7 @@ const RESERVED_SETTINGS: &[&str] = &[
     "plugin",
     "previewMode",
     "editing",
+    "lockScreen",
     "minWidth",
     "minHeight",
     "maxWidth",
