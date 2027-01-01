@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const BACKLIGHT: &str = "/sys/class/backlight";
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+const NVIDIA_EC: &str = "nvidia_wmi_ec_backlight";
+const NVIDIA_VENDOR: &str = "0x10de";
 const DETECT_TIMEOUT: Duration = Duration::from_secs(15);
 const VCP_TIMEOUT: Duration = Duration::from_secs(5);
 const STEP: i32 = 5;
@@ -85,9 +88,69 @@ impl Device {
     }
 }
 
-/// The first readable backlight, in directory order as brightnessctl takes it
+/// Whether the panel a backlight lights is in use, best choice first
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Panel {
+    Connected,
+    Unknown,
+    Disconnected,
+}
+
+impl Panel {
+    fn from_status(status: &str) -> Panel {
+        match status.trim() {
+            "connected" => Panel::Connected,
+            "disconnected" => Panel::Disconnected,
+            _ => Panel::Unknown,
+        }
+    }
+}
+
+fn is_internal(connector: &str) -> bool {
+    ["-eDP-", "-LVDS-", "-DSI-"].iter().any(|kind| connector.contains(kind))
+}
+
+/// The panel behind a backlight. Its parent is either the connector itself (amdgpu, i915) or the
+/// whole GPU (nvidia), whose internal connectors are then looked up; a firmware backlight has neither
+fn panel_state(backlight: &Path) -> Panel {
+    let parent = backlight.join("device");
+    if let Ok(status) = std::fs::read_to_string(parent.join("status")) {
+        return Panel::from_status(&status);
+    }
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries(parent.join("drm"))
+        .flat_map(|card| entries(card.path()))
+        .filter(|connector| is_internal(&connector.file_name().to_string_lossy()))
+        .filter_map(|connector| std::fs::read_to_string(connector.path().join("status")).ok())
+        .map(|status| Panel::from_status(&status))
+        .min()
+        .unwrap_or(Panel::Unknown)
+}
+
+fn has_nvidia_gpu(pci: &Path) -> bool {
+    let devices = std::fs::read_dir(pci).into_iter().flatten().flatten();
+    devices.filter_map(|d| std::fs::read_to_string(d.path().join("vendor")).ok()).any(|v| v.trim() == NVIDIA_VENDOR)
+}
+
+/// The readable backlight that lights the panel in use. A laptop with two GPUs has one per GPU, and
+/// may have one in its embedded controller, which is in charge only while the NVIDIA GPU is powered.
+/// Equal ones go in directory order, as in brightnessctl
+fn choose(root: &Path, pci: &Path) -> Option<Device> {
+    let devices = std::fs::read_dir(root).ok()?.flatten().filter_map(|e| Device::read(e.path()));
+    devices.min_by_key(|device| {
+        if device.name() != NVIDIA_EC {
+            (1, panel_state(&device.dir))
+        } else if has_nvidia_gpu(pci) {
+            (0, Panel::Unknown)
+        } else {
+            (2, Panel::Unknown)
+        }
+    })
+}
+
+/// The backlight to drive
 pub fn backlight(root: &Path) -> Option<Device> {
-    std::fs::read_dir(root).ok()?.flatten().find_map(|e| Device::read(e.path()))
+    choose(root, Path::new(PCI_DEVICES))
 }
 
 /// The backlight's brightness files, to watch for changes
@@ -401,6 +464,84 @@ mod tests {
         std::fs::write(good.join("max_brightness"), "10\n").unwrap();
         assert_eq!(backlight(dir.path()), Some(Device { dir: good, current: 7, max: 10 }));
         assert_eq!(backlight(&dir.path().join("missing")), None);
+    }
+
+    /// A GPU with one internal panel connector, as sysfs lays it out
+    fn gpu(root: &Path, card: &str, connector: &str, status: &str) -> (PathBuf, PathBuf) {
+        let pci = root.join(card);
+        let panel = pci.join("drm").join(card).join(format!("{card}-{connector}"));
+        std::fs::create_dir_all(&panel).unwrap();
+        std::fs::write(panel.join("status"), format!("{status}\n")).unwrap();
+        (pci, panel)
+    }
+
+    fn light(root: &Path, name: &str, parent: &Path) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("brightness"), "7\n").unwrap();
+        std::fs::write(dir.join("max_brightness"), "10\n").unwrap();
+        std::os::unix::fs::symlink(parent, dir.join("device")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_backlight_of_the_connected_panel_is_used() {
+        for (amd, nvidia, expected) in
+            [("connected", "disconnected", "amdgpu_bl1"), ("disconnected", "connected", "nvidia_0")]
+        {
+            // Both creation orders, so that directory order cannot pass the test by luck
+            for nvidia_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let class = dir.path().join("class");
+                let (_, amd_panel) = gpu(dir.path(), "card1", "eDP-1", amd);
+                let (nvidia_pci, _) = gpu(dir.path(), "card0", "eDP-2", nvidia);
+                let mut lights = [("amdgpu_bl1", &amd_panel), ("nvidia_0", &nvidia_pci)];
+                if nvidia_first {
+                    lights.reverse();
+                }
+                for (name, parent) in lights {
+                    light(&class, name, parent);
+                }
+                assert_eq!(backlight(&class).unwrap().name(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn the_embedded_controller_is_used_while_the_nvidia_gpu_is_powered() {
+        for (vendors, expected) in
+            [(&["0x1002", "0x10de"][..], "nvidia_wmi_ec_backlight"), (&["0x1002"][..], "amdgpu_bl1")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (class, pci) = (dir.path().join("class"), dir.path().join("pci"));
+            for (n, vendor) in vendors.iter().enumerate() {
+                std::fs::create_dir_all(pci.join(n.to_string())).unwrap();
+                std::fs::write(pci.join(n.to_string()).join("vendor"), format!("{vendor}\n")).unwrap();
+            }
+            let (_, panel) = gpu(dir.path(), "card1", "eDP-1", "connected");
+            light(&class, "amdgpu_bl1", &panel);
+            light(&class, "nvidia_wmi_ec_backlight", dir.path());
+            assert_eq!(choose(&class, &pci).unwrap().name(), expected);
+        }
+    }
+
+    #[test]
+    fn an_external_display_does_not_make_a_backlight_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pci, _) = gpu(dir.path(), "card0", "eDP-2", "disconnected");
+        gpu(dir.path(), "card0", "HDMI-A-1", "connected");
+        assert_eq!(panel_state(&light(&dir.path().join("class"), "nvidia_0", &pci)), Panel::Disconnected);
+    }
+
+    #[test]
+    fn a_backlight_without_a_known_panel_is_still_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = dir.path().join("PNP0C14:00");
+        std::fs::create_dir_all(&platform).unwrap();
+        let class = dir.path().join("class");
+        let wmi = light(&class, "nvidia_wmi_ec_backlight", &platform);
+        assert_eq!(panel_state(&wmi), Panel::Unknown);
+        assert_eq!(backlight(&class).unwrap().dir, wmi);
     }
 
     #[test]
