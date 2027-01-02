@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,9 @@ use crate::dbus::{
     LOCKS_INTERFACE, LOCKS_PATH, NETWORK_INTERFACE, NETWORK_PATH, SCREENTIME_INTERFACE, SCREENTIME_PATH,
     SCREENTIME_VARS, SYSINFO_INTERFACE, SYSINFO_PATH,
 };
-use crate::{claim, keymap, launcher, lyrics, monitors, notify, plugins, presets, screentime, system, wallpaper};
+use crate::{
+    claim, keymap, launcher, lyrics, monitors, notify, plugins, presets, screenshot, screentime, system, wallpaper,
+};
 
 pub const USAGE: &str = "\
 Usage: serpantinum-core [COMMAND]
@@ -48,10 +50,11 @@ Commands:
                                 start, so the series is full at once
   watch locks                   Print Caps Lock and Num Lock now and on every change
   watch compositor              Print the workspaces, windows and keyboard layout of Sway, Niri,
-                                Mango or Umbriel now and on every change
+                                Mango, Umbriel or KWin now and on every change
   watch brightness              Print the brightness in percent and its backend now and on every change
   watch network                 Print NetworkManager's connectivity and every interface's first IPv4
                                 address and Wi-Fi frequency in MHz now and on every change
+  watch nightlight              Print KWin's Night Light now and on every change, its schedule's too
   watch clipboard               Keep the clipboard history of the Wayland compositor in
                                 WAYLAND_DISPLAY while running, and print its revision and the
                                 protocol followed now and whenever the history changes
@@ -72,6 +75,10 @@ Commands:
   launcher log NAME             Count a launch of NAME
   launcher files QUERY          Print files matching QUERY, or completing it when it is a path
   monitors                      Print the outputs in use with their size and refresh rate
+  screenshot FILE [--output NAME | --geometry \"X,Y WxH\"]
+                                Save what KWin shows as a PNG: every output, the one named, or an
+                                area in logical pixels. For KWin, which grim cannot capture. Needs
+                                no daemon
   system can-hibernate          Print yes or no
   system fingerprint [PAM_DIR]  Exit with 0 when fingerprint unlock is set up, else 1
   wallpaper index DIR CACHE_DIR [RUN_DIR]
@@ -273,7 +280,8 @@ fn command(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let (positional, options) = options(args)?;
-    if let Some(name) = options.keys().find(|n| !matches!(**n, "interval" | "count" | "cache-dir" | "app" | "db-dir")) {
+    let known = ["interval", "count", "cache-dir", "app", "db-dir", "output", "geometry"];
+    if let Some(name) = options.keys().find(|n| !known.contains(*n)) {
         return Err(usage(format!("unknown option --{name}")));
     }
     match positional.as_slice() {
@@ -305,6 +313,7 @@ fn command(args: &[String]) -> Result<()> {
         ["watch", "compositor"] => watch(COMPOSITOR_PATH, COMPOSITOR_INTERFACE, Lease::Session),
         ["watch", "brightness"] => watch(BRIGHTNESS_PATH, BRIGHTNESS_INTERFACE, Lease::Plain),
         ["watch", "network"] => watch(NETWORK_PATH, NETWORK_INTERFACE, Lease::Plain),
+        ["watch", "nightlight"] => watch_nightlight(),
         ["watch", "clipboard"] => {
             // The watcher holds the lease that records the clipboard, so it goes with the shell
             // SAFETY: prctl with PR_SET_PDEATHSIG only sets a flag of this process
@@ -337,6 +346,17 @@ fn command(args: &[String]) -> Result<()> {
                     .to_string(),
             );
             Ok(())
+        }
+        ["screenshot", file] => {
+            let target = match (options.get("output"), options.get("geometry")) {
+                (Some(name), None) => screenshot::Target::Output(name),
+                (None, Some(area)) => {
+                    screenshot::parse_geometry(area).ok_or_else(|| usage("--geometry takes \"X,Y WxH\""))?
+                }
+                (None, None) => screenshot::Target::Workspace,
+                _ => return Err(usage("--output and --geometry exclude each other")),
+            };
+            screenshot::capture(&target, Path::new(file)).map_err(failed)
         }
         ["keymap"] => {
             let keymap = keymap::current().ok_or_else(|| failed("cannot tell the keyboard layout"))?;
@@ -623,6 +643,25 @@ fn watch(path: &'static str, interface: &'static str, lease: Lease) -> Result<()
         if state.1 {
             print(&Json::Object(state.0.clone()).to_string());
         }
+    }
+    Err(failed("lost the session bus"))
+}
+
+/// KWin's Night Light, read from KWin itself: the daemon has no part in it
+fn watch_nightlight() -> Result<()> {
+    let conn = connect()?;
+    let props = PropertiesProxy::builder(&conn)
+        .destination("org.kde.KWin")?
+        .path("/org/kde/KWin/NightLight")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
+    let changes = props.receive_properties_changed()?;
+    let mut state = snapshot(&props, "org.kde.KWin.NightLight")?.0;
+    print(&Json::Object(state.clone()).to_string());
+    for signal in changes {
+        let Ok(args) = signal.args() else { continue };
+        merge(&mut state, args.changed_properties().iter().map(|(name, value)| (*name, value)));
+        print(&Json::Object(state.clone()).to_string());
     }
     Err(failed("lost the session bus"))
 }

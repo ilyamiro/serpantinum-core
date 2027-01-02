@@ -1041,6 +1041,7 @@ impl Core {
             std::thread::sleep(Duration::from_millis(100));
             bluetooth.shutdown();
             clipboard.hand_off();
+            compositor::kwin::unload();
             std::process::exit(0);
         });
     }

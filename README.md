@@ -18,6 +18,7 @@ serpantinum-core watch locks                  # Caps Lock and Num Lock, now and 
 serpantinum-core watch compositor             # Sway, Niri, Mango or Umbriel workspaces, windows and layout
 serpantinum-core watch brightness             # brightness in percent and its backend
 serpantinum-core watch network                # connectivity, IPv4 addresses and Wi-Fi frequencies
+serpantinum-core watch nightlight             # KWin's Night Light, now and on every change
 serpantinum-core bluetooth agent              # register a BlueZ pairing agent while running
 serpantinum-core brightness set 40            # also get, raise, lower and backend
 serpantinum-core watch idle "$XDG_RUNTIME_DIR/serpantinum/lock/locked"
@@ -26,6 +27,7 @@ serpantinum-core screentime stats 2026-11-06  # a day's screen time statistics
 serpantinum-core launcher rank                # launcher scores from screen time and launches
 serpantinum-core launcher files notes         # files for the launcher's file search
 serpantinum-core monitors                     # outputs in use with their size and refresh rate
+serpantinum-core screenshot shot.png          # what KWin shows as a PNG; --output or --geometry for a part
 serpantinum-core wallpaper index ~/Pictures/Wallpapers "$XDG_CACHE_HOME/serpantinum/wallpaper"
 serpantinum-core presets list "$XDG_STATE_HOME/serpantinum/presets" "$XDG_STATE_HOME/serpantinum/widgets"
 serpantinum-core system can-hibernate
@@ -64,14 +66,16 @@ flicker from other keyboards.
 The compositor feed speaks each compositor's own socket: Sway's i3-ipc, Niri's JSON socket,
 Mango's IPC socket and Umbriel's, so following them costs no processes. Every watcher passes the
 variables that locate its compositor, because the daemon may outlive a login. Of Hyprland, which the
-shell reads natively, only the focused window is followed, for screen time.
+shell reads natively, only the focused window is followed, for screen time. KWin has no socket: a
+script loaded into it over D-Bus reports instead.
 
 `monitors` asks the same sockets, and Hyprland's, for the outputs in use. On other compositors it
 asks for the Wayland outputs (`wl_output` 4 or later), and without a compositor it lists the
 connectors the kernel reports connected.
 
 Brightness drives the first backlight in `/sys/class/backlight`, through logind when its file is
-not writable, else the first DDC/CI display through `ddcutil`. `watch idle` serves
+not writable, else Plasma's brightness service when it runs, else the first DDC/CI display through
+`ddcutil`. `watch idle` serves
 `org.freedesktop.ScreenSaver` while it runs, and with `sleep-lock on` on its standard input holds a
 logind sleep delay inhibitor until the lock screen's marker file appears. Screen time counts the
 focused app once a second into the shell's sqlite database, and notifies when a daily limit from

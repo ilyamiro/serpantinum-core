@@ -1,8 +1,9 @@
 //! Screen brightness. A backlight in /sys/class/backlight is read directly and written directly
 //! when permitted, else through logind, as brightnessctl does; percentages round the way it rounds
-//! them. Without a backlight, the first display that answers over DDC/CI is driven with ddcutil,
-//! its bus and maximum cached in the shell's run directory and every call serialized by the same
-//! lock file the shell's script used.
+//! them. Without a backlight, Plasma's own brightness service is asked when it runs, since it also
+//! dims an output in HDR, where DDC/CI changes nothing. Else the first display that answers over
+//! DDC/CI is driven with ddcutil, its bus and maximum cached in the shell's run directory and every
+//! call serialized by the same lock file the shell's script used.
 
 use std::fs::File;
 use std::io::Read;
@@ -17,10 +18,12 @@ const DETECT_TIMEOUT: Duration = Duration::from_secs(15);
 const VCP_TIMEOUT: Duration = Duration::from_secs(5);
 const STEP: i32 = 5;
 const DDCUTIL: &str = "ddcutil";
+const PLASMA: &str = "org.kde.ScreenBrightness";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Backlight,
+    Plasma,
     Ddc,
     None,
 }
@@ -29,6 +32,7 @@ impl Backend {
     pub fn name(self) -> &'static str {
         match self {
             Backend::Backlight => "backlight",
+            Backend::Plasma => "plasma",
             Backend::Ddc => "ddc",
             Backend::None => "none",
         }
@@ -99,10 +103,35 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
+/// The first display of Plasma's brightness service
+fn plasma() -> Option<zbus::blocking::Proxy<'static>> {
+    let bus = zbus::blocking::Connection::session().ok()?;
+    let service = zbus::blocking::Proxy::new(&bus, PLASMA, "/org/kde/ScreenBrightness", PLASMA).ok()?;
+    let displays: Vec<String> = service.get_property("DisplaysDBusNames").ok()?;
+    let path = format!("/org/kde/ScreenBrightness/{}", displays.first()?);
+    zbus::blocking::Proxy::new(&bus, PLASMA, path, "org.kde.ScreenBrightness.Display").ok()
+}
+
+fn plasma_percent(display: &zbus::blocking::Proxy) -> Option<i32> {
+    let current: i32 = display.get_property("Brightness").ok()?;
+    let max: i32 = display.get_property("MaxBrightness").ok().filter(|m| *m > 0)?;
+    Some((f64::from(current) * 100.0 / f64::from(max)).round() as i32)
+}
+
+fn plasma_set(display: &zbus::blocking::Proxy, percent: i32) -> Option<i32> {
+    let percent = percent.clamp(0, 100);
+    let max: i32 = display.get_property("MaxBrightness").ok()?;
+    // Flag 1 keeps Plasma's own indicator hidden
+    display.call_method("SetBrightness", &((f64::from(max) * f64::from(percent) / 100.0).round() as i32, 1u32)).ok()?;
+    Some(percent)
+}
+
 /// What may control the brightness here: `Ddc` only tells that ddcutil is there to try
 fn candidate() -> Backend {
     if backlight(Path::new(BACKLIGHT)).is_some() {
         Backend::Backlight
+    } else if plasma().is_some() {
+        Backend::Plasma
     } else if on_path(DDCUTIL) {
         Backend::Ddc
     } else {
@@ -331,6 +360,7 @@ pub fn run_dir() -> PathBuf {
 pub fn get(ddc: &Ddc) -> Option<i32> {
     match candidate() {
         Backend::Backlight => backlight(Path::new(BACKLIGHT)).map(|d| d.percent()),
+        Backend::Plasma => plasma().and_then(|display| plasma_percent(&display)),
         Backend::Ddc => ddc.get(),
         Backend::None => None,
     }
@@ -347,6 +377,14 @@ pub fn change(ddc: &Ddc, change: Change) -> Result<Option<i32>, String> {
             };
             write_backlight(&device, value)?;
             Ok(Device::read(device.dir).map(|d| d.percent()))
+        }
+        Backend::Plasma => {
+            let display = plasma().ok_or("Plasma's brightness service went away")?;
+            let percent = match change {
+                Change::Set(percent) => Some(percent),
+                Change::Step(up) => plasma_percent(&display).map(|now| now + if up { STEP } else { -STEP }),
+            };
+            Ok(Some(percent.and_then(|p| plasma_set(&display, p)).ok_or("Plasma could not set the brightness")?))
         }
         Backend::Ddc => match change {
             Change::Set(percent) => ddc.set(percent),

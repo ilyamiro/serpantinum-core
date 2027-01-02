@@ -18,6 +18,7 @@ mod network;
 mod notify;
 mod plugins;
 mod presets;
+mod screenshot;
 mod screentime;
 mod sysinfo;
 mod system;
